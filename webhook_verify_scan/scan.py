@@ -1,0 +1,309 @@
+import ast
+import itertools
+import re
+from typing import Dict, List, NamedTuple, Optional, Set, Tuple
+
+RULES = ["self-minted-signature", "empty-or-default-secret", "plain-compare", "reserialized-body"]
+IDENT = r"[A-Za-z_$][A-Za-z0-9_$]*"
+STRING = r"(?:\"[^\"]*\"|'[^']*'|`[^`]*`)"
+QUOTED = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`''')
+
+
+class Finding(NamedTuple):
+    line: int
+    rule: str
+    detail: str
+
+
+FUNC_PY = re.compile(r"\A\s*(?:async\s+)?def\s")
+FUNC_JS = re.compile(r"\bfunction\b|=>")
+ASSIGN = re.compile(r"\A\s*(?:(?:const|let|var)\s+)?(" + IDENT + r")\s*(?::[^=]*)?=(?![=>])\s*(.*)\Z")
+ASSIGN_DOTTED = re.compile(
+    r"\A\s*(?:(?:const|let|var)\s+)?((?:" + IDENT + r"\.)*" + IDENT + r")\s*(?::[^=]*)?=(?![=>])\s*(.*)\Z"
+)
+SIGN = re.compile(
+    r"(?:\bgenerateTestHeaderString|\bgenerate_test_header_string|\bcreateHmac|\bhmac\.new|\bhmac\.HMAC|\bHMAC|\.hexdigest|\.digest)\s*\("
+)
+RESERIALIZE = re.compile(r"\bJSON\.stringify\s*\(|\bjson\.dumps\s*\(")
+IGNORE = {"Buffer", "from", "str", "bytes", "bytearray", "encode", "decode", "utf8"}
+VERIFY_CALL = re.compile(r"\b(constructEventAsync|constructEvent|compare_digest|timingSafeEqual)\s*\(")
+BODY_CALL = re.compile(r"(?:\b(constructEventAsync|constructEvent)\s*\(|\.(update)\s*\(|\b(hmac\.new|HMAC)\s*\()")
+SECRET_NAME = re.compile(r"secret|signing|webhook", re.IGNORECASE)
+FALLBACKS = [
+    re.compile(r"(?:\bgetenv|\benviron\.get)\s*\(\s*[^,()]*,\s*(?:\"[^\"]*\"|'[^']*')\s*\)"),
+    re.compile(r"\bprocess\.env(?:\." + IDENT + r"|\[[^\]]*\])\s*(?:\|\||\?\?)\s*" + STRING),
+    re.compile(r"\bor\s+(?:\"[^\"]*\"|'[^']*')"),
+]
+EMPTY_LITERAL = re.compile(r"\A(?:\"\"|'')\s*;?\s*\Z")
+COMPARE = re.compile(r"===|!==|==|!=")
+SIG_WORD = re.compile(r"(?<![A-Za-z0-9])sig(?![a-z0-9])")
+LENGTH = re.compile(r"\.length\b|\blen\(")
+PLAIN_LITERAL = re.compile(r"\A(?:None|null|undefined|true|false|True|False|[0-9]+|\"\"|'')\Z")
+OPERAND_STOP = set(" \t\r\n\f\v=!<>&|,;{}")
+MAX_LINE = 2000
+MAX_CALLS = 8
+
+
+def language(path: str) -> Optional[str]:
+    lower = path.lower()
+    if lower.endswith(".py"):
+        return "py"
+    for ext in (".js", ".mjs", ".cjs", ".ts"):
+        if lower.endswith(ext):
+            return "js"
+    return None
+
+
+def code_lines(text: str, lang: str) -> List[Tuple[int, str]]:
+    out: List[Tuple[int, str]] = []
+    for number, raw in enumerate(text.split("\n"), 1):
+        line = raw[:-1] if raw.endswith("\r") else raw
+        stripped = line.strip()
+        if stripped == "" or len(line) > MAX_LINE:
+            continue
+        if lang == "py" and stripped.startswith("#"):
+            continue
+        if lang == "js" and (stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*")):
+            continue
+        out.append((number, line))
+    return out
+
+
+def split_scopes(lines: List[Tuple[int, str]], lang: str) -> List[List[Tuple[int, str]]]:
+    if lang == 'py':
+        scopes: List[List[Tuple[int, str]]] = [[]]
+        stack: List[Tuple[int, List[Tuple[int, str]]]] = [(-1, scopes[0])]
+        depth = 0
+        continued = False
+        for item in lines:
+            line = item[1]
+            indent = len(line.expandtabs(8)) - len(line.expandtabs(8).lstrip())
+            in_continuation = depth > 0 or continued
+            while not in_continuation and len(stack) > 1 and indent <= stack[-1][0]:
+                stack.pop()
+            if not in_continuation and FUNC_PY.search(line):
+                scope: List[Tuple[int, str]] = []
+                scopes.append(scope)
+                stack.append((indent, scope))
+            stack[-1][1].append(item)
+            bare = QUOTED.sub('', line).split('#', 1)[0]
+            for char in bare:
+                if char in '([{':
+                    depth += 1
+                elif char in ')]}':
+                    depth = max(0, depth - 1)
+            continued = bare.rstrip().endswith('\\')
+        return scopes
+    start = FUNC_PY if lang == "py" else FUNC_JS
+    scopes: List[List[Tuple[int, str]]] = [[]]
+    for item in lines:
+        if start.search(item[1]) and scopes[-1]:
+            scopes.append([])
+        scopes[-1].append(item)
+    return scopes
+
+
+def split_args(line: str, open_index: int) -> Optional[List[str]]:
+    args: List[str] = []
+    depth = 0
+    quote = ""
+    current = ""
+    i = open_index
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            current += ch
+            if ch == quote and line[i - 1] != "\\":
+                quote = ""
+        elif ch in "\"'`":
+            quote = ch
+            current += ch
+        elif ch in "([{":
+            depth += 1
+            if depth > 1:
+                current += ch
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                args.append(current.strip())
+                return [a for a in args] if args != [""] else []
+            current += ch
+        elif ch == "," and depth == 1:
+            args.append(current.strip())
+            current = ""
+        else:
+            current += ch
+        i += 1
+    return None
+
+
+def names_in(arg: str) -> Set[str]:
+    bare = re.sub(STRING, "", arg)
+    return {n for n in re.findall(IDENT, bare) if n not in IGNORE}
+
+
+def all_minted(arg: str, minted: Set[str]) -> bool:
+    names = names_in(arg)
+    return bool(names) and names <= minted
+
+
+def rule_self_minted(text: str, minted: Set[str]) -> Optional[str]:
+    if not minted:
+        return None
+    for m in itertools.islice(VERIFY_CALL.finditer(text), MAX_CALLS):
+        args = split_args(text, m.end() - 1)
+        if args is None:
+            continue
+        name = m.group(1)
+        if name.startswith("constructEvent"):
+            hit = len(args) >= 2 and all_minted(args[1], minted)
+        else:
+            hit = len(args) >= 2 and all_minted(args[0], minted) and all_minted(args[1], minted)
+        if hit:
+            return "the signature given to %s is made inside this function, not read from the request" % name
+    return None
+
+
+def rule_secret(text: str) -> Optional[str]:
+    m = ASSIGN_DOTTED.match(text)
+    if not m:
+        return None
+    name = m.group(1).split(".")[-1]
+    if not SECRET_NAME.search(name):
+        return None
+    rhs = m.group(2)
+    if EMPTY_LITERAL.match(rhs):
+        return "%s is set to an empty string" % name
+    for pattern in FALLBACKS:
+        if pattern.search(rhs):
+            return "%s falls back to a literal value when no secret is configured" % name
+    return None
+
+
+def left_operand(text: str) -> str:
+    end = len(text.rstrip())
+    start = end
+    while start > 0 and text[start - 1] not in OPERAND_STOP:
+        start -= 1
+    return text[start:end]
+
+
+def right_operand(text: str) -> str:
+    start = len(text) - len(text.lstrip())
+    end = start
+    while end < len(text) and text[end] not in OPERAND_STOP:
+        end += 1
+    return text[start:end]
+
+
+def sig_like(operand: str, minted: Set[str]) -> bool:
+    lower = operand.lower()
+    if "signature" in lower or "digest" in lower or SIG_WORD.search(operand):
+        return True
+    return operand.strip("()!:;") in minted
+
+
+def rule_compare(text: str, minted: Set[str]) -> Optional[str]:
+    for m in itertools.islice(COMPARE.finditer(text), MAX_CALLS):
+        left = text[: m.start()]
+        right = text[m.end():]
+        lop = left_operand(left)
+        rop = right_operand(right)
+        if lop == "" or rop == "":
+            continue
+        if re.search(r"\btypeof\s+[^\s]*\s*\Z", left):
+            continue
+        if PLAIN_LITERAL.match(lop.strip("()!:;")) or PLAIN_LITERAL.match(rop.strip("()!:;")):
+            continue
+        if LENGTH.search(lop) or LENGTH.search(rop):
+            continue
+        if sig_like(lop, minted) or sig_like(rop, minted):
+            return "a signature is compared with %s; use a constant-time compare" % m.group(0)
+    return None
+
+
+def rule_reserialized(text: str, bodies: Set[str], lang: str) -> Optional[str]:
+    for m in itertools.islice(BODY_CALL.finditer(text), MAX_CALLS):
+        args = split_args(text, m.end() - 1)
+        if args is None:
+            continue
+        name = m.group(1) or m.group(2) or m.group(3)
+        if m.group(3) and lang == 'py':
+            kw = next((re.match(r"\A\s*msg\s*=\s*(.*)\Z", arg) for arg in args
+                       if re.match(r"\A\s*msg\s*=", arg)), None)
+            positional = [arg for arg in args if not re.match(r"\A\s*" + IDENT + r"\s*=", arg)]
+            if kw:
+                arg = kw.group(1)
+            elif len(positional) >= 2:
+                arg = positional[1]
+            else:
+                continue
+        elif m.group(3):
+            if len(args) < 2:
+                continue
+            arg = args[1]
+        else:
+            if not args:
+                continue
+            arg = args[0]
+        if RESERIALIZE.search(arg) or (names_in(arg) & bodies):
+            return "%s is given a re-serialized body; use the raw request body" % name
+    return None
+
+
+def unconditional_python_assignments(text: str) -> Dict[Tuple[int, str], Set[str]]:
+    """Find simple assignments executed directly in a module or function body.
+
+    Branches and invalid snippets are deliberately excluded. Their control flow
+    cannot safely justify discarding provenance in this line-oriented scanner.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return {}
+    direct: Dict[Tuple[int, str], Set[str]] = {}
+    statement_counts: Dict[int, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.stmt):
+            statement_counts[node.lineno] = statement_counts.get(node.lineno, 0) + 1
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for stmt in node.body:
+            if stmt.end_lineno != stmt.lineno or statement_counts[stmt.lineno] != 1:
+                continue
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                direct[(stmt.lineno, stmt.targets[0].id)] = {child.id for child in ast.walk(stmt.value) if isinstance(child, ast.Name)}
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                direct[(stmt.lineno, stmt.target.id)] = {child.id for child in ast.walk(stmt.value) if isinstance(child, ast.Name)}
+    return direct
+
+
+def scan(text: str, lang: str) -> List[Finding]:
+    found: List[Finding] = []
+    direct_assignments = unconditional_python_assignments(text) if lang == 'py' else {}
+    for scope in split_scopes(code_lines(text, lang), lang):
+        minted: Set[str] = set()
+        bodies: Set[str] = set()
+        for number, line in scope:
+            assigned = ASSIGN.match(line)
+            if assigned and (number, assigned.group(1)) in direct_assignments:
+                name = assigned.group(1)
+                if not (direct_assignments[(number, name)] & (minted | bodies)):
+                    minted.discard(name)
+                    bodies.discard(name)
+            if assigned and SIGN.search(assigned.group(2)):
+                minted.add(assigned.group(1))
+            if assigned and RESERIALIZE.search(assigned.group(2)):
+                bodies.add(assigned.group(1))
+            checks: List[Tuple[str, Optional[str]]] = [
+                (RULES[0], rule_self_minted(line, minted)),
+                (RULES[1], rule_secret(line)),
+                (RULES[2], rule_compare(line, minted)),
+                (RULES[3], rule_reserialized(line, bodies, lang)),
+            ]
+            for rule, detail in checks:
+                if detail is not None:
+                    found.append(Finding(number, rule, detail))
+    found.sort(key=lambda f: (f.line, RULES.index(f.rule)))
+    return found
