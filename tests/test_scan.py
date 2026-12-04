@@ -1,0 +1,601 @@
+import unittest
+
+from webhook_verify_scan.scan import scan
+
+
+class ScanTests(unittest.TestCase):
+    def test_same_line_reassignment_does_not_clear_provenance_early(self) -> None:
+        code = ('def f(k, b, supplied):\n'
+                '    expected = hmac.new(k, b).hexdigest()\n'
+                '    expected = expected == supplied; result = expected; expected = False')
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(3, 'plain-compare')])
+
+    def test_fstring_reassignment_preserves_provenance(self) -> None:
+        code = ('def f(k, b, supplied):\n'
+                '    expected = hmac.new(k, b).hexdigest()\n'
+                '    expected = f"{expected}"\n'
+                '    return expected == supplied')
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(4, 'plain-compare')])
+
+    def test_multiline_reassignment_does_not_clear_provenance(self) -> None:
+        code = ('def f(k, b, supplied):\n'
+                '    expected = hmac.new(k, b).hexdigest()\n'
+                '    expected = (\n        expected.lower()\n    )\n'
+                '    return expected == supplied')
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(6, 'plain-compare')])
+
+    def test_python_unconditional_reassignment_clears_provenance(self) -> None:
+        code = ('def f(k, b, req):\n'
+                '    expected = hmac.new(k, b).hexdigest()\n'
+                '    supplied = hmac.new(k, b).hexdigest()\n'
+                '    supplied = req.headers["X"]\n'
+                '    body = json.dumps(b)\n'
+                '    body = req.get_data()\n'
+                '    hmac.compare_digest(expected, supplied)\n'
+                '    hmac.new(k, body)')
+        self.assertEqual(scan(code, 'py'), [])
+
+    def test_conditional_python_assignment_does_not_clear_provenance(self) -> None:
+        code = ('def f(k, b, supplied, flag):\n'
+                '    expected = hmac.new(k, b).hexdigest()\n'
+                '    if flag:\n        expected = supplied\n'
+                '    return expected == supplied')
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(5, 'plain-compare')])
+
+    def test_reassignment_reading_previous_value_keeps_provenance(self) -> None:
+        code = ('def f(k, b, supplied):\n'
+                '    expected = hmac.new(k, b).hexdigest()\n'
+                '    expected = expected.lower()\n'
+                '    return expected == supplied')
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(4, 'plain-compare')])
+
+    def test_invalid_python_does_not_clear_provenance(self) -> None:
+        code = ('def f(k, b, supplied):\n'
+                '    expected = hmac.new(k, b).hexdigest()\n'
+                '    expected = supplied\n'
+                '    return expected == supplied\ninvalid :=')
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(4, 'plain-compare')])
+
+    def test_js_hmac_positional_assignment_expression(self) -> None:
+        code = 'HMAC(key, body = JSON.stringify(payload));'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(1, 'reserialized-body')])
+
+    def test_nested_function_keeps_outer_and_separates_inner_scope(self) -> None:
+        code = ('def outer(k, body, supplied):\n'
+                '    expected = hmac.new(k, body).hexdigest()\n'
+                '    def helper():\n'
+                '        expected = supplied\n'
+                '        return expected == supplied\n'
+                '    return expected == supplied\n'
+                'def other(expected, supplied):\n'
+                '    return expected == supplied')
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(6, 'plain-compare')])
+
+    def test_multiline_expression_and_escaped_quote_keep_scopes(self) -> None:
+        code = ('def f(\n    k, body, supplied\n):\n'
+                '    expected = hmac.new(k, body).hexdigest()\n'
+                '    log(\n        "escaped \\\" ("\n)\n'
+                '    return expected == supplied\n'
+                'def other(expected, supplied):\n'
+                '    return expected == supplied')
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(8, 'plain-compare')])
+
+    def test_hmac_msg_keyword_any_order(self) -> None:
+        code = ('hmac.new(key=k, digestmod="sha256", msg=json.dumps(p).encode())\n'
+                'hmac.HMAC(digestmod="sha256", msg=json.dumps(p).encode(), key=k)\n'
+                'hmac.new(k, raw, digestmod="sha256")')
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')],
+                         [(1, 'reserialized-body'), (2, 'reserialized-body')])
+
+    def test_scan_ts_generated_header_passed_to_construct_event(self) -> None:
+        code = 'function f(req) {\n  const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n  return stripe.webhooks.constructEvent(p, h, s);\n}'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(3, 'self-minted-signature')])
+
+    def test_scan_ts_header_from_request_not_flagged(self) -> None:
+        code = 'function f(req) {\n  const h = req.headers["stripe-signature"];\n  return stripe.webhooks.constructEvent(p, h, s);\n}'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [])
+
+    def test_scan_py_two_minted_values_in_compare_digest(self) -> None:
+        code = 'def f(body, key):\n    a = hmac.new(key, body, hashlib.sha256).hexdigest()\n    b = hmac.new(key, body, hashlib.sha256).hexdigest()\n    return hmac.compare_digest(a, b)'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(4, 'self-minted-signature')])
+
+    def test_scan_py_minted_vs_header_not_flagged(self) -> None:
+        code = 'def f(request, key, body):\n    a = hmac.new(key, body, hashlib.sha256).hexdigest()\n    b = request.headers.get("X-Sig")\n    return hmac.compare_digest(a, b)'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_js_two_minted_values_in_timing_safe_equal(self) -> None:
+        code = 'function f(body, key) {\n  const a = crypto.createHmac("sha256", key).update(body).digest("hex");\n  const b = crypto.createHmac("sha256", key).update(body).digest("hex");\n  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));\n}'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(4, 'self-minted-signature')])
+
+    def test_scan_py_value_minted_in_another_function_not_flagged(self) -> None:
+        code = 'def make(key, body):\n    sig = hmac.new(key, body, hashlib.sha256).hexdigest()\n    return sig\n\n\ndef check(request, key):\n    sig = request.headers.get("X-Sig")\n    return hmac.compare_digest(sig, sig)'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_ts_construct_event_async_flagged(self) -> None:
+        code = 'async function f(p, s) {\n  const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n  return await stripe.webhooks.constructEventAsync(p, h, s);\n}'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(3, 'self-minted-signature')])
+
+    def test_scan_js_value_minted_after_the_call_not_flagged(self) -> None:
+        code = 'function f(p, s, h) {\n  stripe.webhooks.constructEvent(p, h, s);\n  h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n}'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [])
+
+    def test_scan_js_call_split_over_lines_not_flagged(self) -> None:
+        code = 'function f(p, s) {\n  const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n  return stripe.webhooks.constructEvent(\n    p, h, s);\n}'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [])
+
+    def test_scan_js_arrow_function_starts_a_new_scope(self) -> None:
+        code = 'const a = (p, s) => {\n  const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n};\nconst b = (p, h, s) => {\n  return stripe.webhooks.constructEvent(p, h, s);\n};'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [])
+
+    def test_scan_py_module_level_code_is_one_scope(self) -> None:
+        code = 'a = hmac.new(k, m, hashlib.sha256).hexdigest()\nb = hmac.new(k, m, hashlib.sha256).hexdigest()\nok = hmac.compare_digest(a, b)'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(3, 'self-minted-signature')])
+
+    def test_scan_js_wrapped_minted_values_are_still_minted(self) -> None:
+        code = 'function f(k, m) {\n  const a = crypto.createHmac("sha256", k).update(m).digest("hex");\n  return crypto.timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(a, "hex"));\n}'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(3, 'self-minted-signature')])
+
+    def test_scan_py_getenv_keyword_default(self) -> None:
+        for code in ('WEBHOOK_SECRET = os.getenv("X", default="")', "WEBHOOK_SECRET = os.environ.get('X', default = 'dev')"):
+            with self.subTest(code=code):
+                self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'empty-or-default-secret')])
+        self.assertEqual(scan('WEBHOOK_SECRET = os.getenv("X", default=DEFAULT)', 'py'), [])
+
+    def test_scan_py_getenv_empty_default(self) -> None:
+        code = 'WEBHOOK_SECRET = os.getenv("X", "")'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'empty-or-default-secret')])
+
+    def test_scan_py_environ_get_literal_default(self) -> None:
+        code = 'signing_key = os.environ.get("X", "default_secret")'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'empty-or-default-secret')])
+
+    def test_scan_js_or_empty_string(self) -> None:
+        code = "const webhookSecret = process.env.X || '';"
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(1, 'empty-or-default-secret')])
+
+    def test_scan_js_nullish_literal(self) -> None:
+        code = 'const secret = process.env.X ?? "changeme";'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(1, 'empty-or-default-secret')])
+
+    def test_scan_py_or_empty_string(self) -> None:
+        code = 'secret = str(os.getenv("X") or "")'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'empty-or-default-secret')])
+
+    def test_scan_py_empty_literal(self) -> None:
+        code = 'secret = ""'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'empty-or-default-secret')])
+
+    def test_scan_py_triple_quoted_empty_literals(self) -> None:
+        for rhs in ('""""""', "''''''", "b''''''", 'r""""""'):
+            code = 'secret = ' + rhs
+            self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'empty-or-default-secret')], rhs)
+
+    def test_scan_py_bare_prefix_name_not_empty_secret(self) -> None:
+        for name in ('r', 'b', 'f', 'u', 'rb', 'br', 'fr', 'rf', 'R', 'Rb'):
+            code = 'secret = ' + name
+            self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [], name)
+
+    def test_scan_js_bare_prefix_name_not_empty_secret(self) -> None:
+        for name in ('r', 'b', 'f', 'u', 'rb'):
+            code = f'const secret = {name};'
+            self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [], name)
+
+    def test_scan_js_empty_literal(self) -> None:
+        code = "let secret = '';"
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(1, 'empty-or-default-secret')])
+
+    def test_scan_py_other_name_not_flagged(self) -> None:
+        code = 'region = os.getenv("REGION", "eu")'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_py_no_fallback_not_flagged(self) -> None:
+        code = 'secret = os.getenv("X")'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_js_no_fallback_not_flagged(self) -> None:
+        code = 'const secret = process.env.X;'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [])
+
+    def test_scan_py_dotted_name_and_mixed_case(self) -> None:
+        code = 'self.Signing_Key = os.getenv("X", "k")'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'empty-or-default-secret')])
+
+    def test_scan_py_commented_out_not_flagged(self) -> None:
+        code = '# secret = ""'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_js_commented_out_not_flagged(self) -> None:
+        code = "// const secret = '';\n/* const webhookSecret = process.env.X || ''; */\n * secret = '';"
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [])
+
+    def test_scan_py_webhook_url_default_is_flagged_known_noise(self) -> None:
+        code = 'WEBHOOK_URL = os.getenv("U", "http://localhost")'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'empty-or-default-secret')])
+
+    def test_scan_py_hardcoded_nonempty_secret_not_covered(self) -> None:
+        code = 'secret = "abc"'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_py_variable_default_not_flagged(self) -> None:
+        code = 'secret = os.getenv("X", DEFAULT)'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_py_signature_name_with_double_equals(self) -> None:
+        code = 'def f(signature, other):\n    return signature == other'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(2, 'plain-compare')])
+
+    def test_scan_js_sig_header_with_triple_equals(self) -> None:
+        code = 'function f(sigHeader, x) {\n  return sigHeader === x;\n}'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(2, 'plain-compare')])
+
+    def test_scan_py_hexdigest_call_with_not_equals(self) -> None:
+        code = 'def f(mac, header):\n    if mac.hexdigest() != header:\n        return False'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(2, 'plain-compare')])
+
+    def test_scan_js_sig_with_strict_not_equals(self) -> None:
+        code = 'function f(sig, x) {\n  if (sig !== x) {\n    return false;\n  }\n}'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(2, 'plain-compare')])
+
+    def test_scan_py_minted_value_compared_with_header(self) -> None:
+        code = 'def f(key, body, header):\n    expected = hmac.new(key, body, hashlib.sha256).hexdigest()\n    return expected == header'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(3, 'plain-compare')])
+
+    def test_scan_py_header_get_call_compared(self) -> None:
+        code = 'def f(request, expected):\n    return request.headers.get("X-Signature") == expected'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(2, 'plain-compare')])
+
+    def test_scan_py_prefixed_minted_digest_compared(self) -> None:
+        for expr in ('header == "sha256=" + expected', '"sha256=" + expected == header',
+                     'header != "v1=" + expected + ""', "header == 'sha256=' + expected",
+                     'header == "sha256=" +expected', 'header == "sha256="+ expected',
+                     '"sha256=" +expected == header', '"sha256="+ expected == header',
+                     'header == "v1=" +  \texpected', 'header == "sha256="+expected'):
+            with self.subTest(expr=expr):
+                code = 'def f(key, body, header):\n    expected = hmac.new(key, body, hashlib.sha256).hexdigest()\n    return ' + expr
+                self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(3, 'plain-compare')])
+
+    def test_scan_js_prefixed_minted_digest_compared(self) -> None:
+        code = ('function f(key, body, header) {\n'
+                '  const expected = crypto.createHmac("sha256", key).update(body).digest("hex");\n'
+                '  return header === "sha256=" + expected;\n}')
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(3, 'plain-compare')])
+
+    def test_scan_js_prefixed_minted_digest_mixed_spacing(self) -> None:
+        for expr in ('header === "sha256=" +expected', 'header === "sha256="+ expected',
+                     '"sha256=" +expected === header'):
+            with self.subTest(expr=expr):
+                code = ('function f(key, body, header) {\n'
+                        '  const expected = crypto.createHmac("sha256", key).update(body).digest("hex");\n'
+                        '  return ' + expr + ';\n}')
+                self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(3, 'plain-compare')])
+
+    def test_scan_py_plus_assign_not_a_join(self) -> None:
+        code = 'def f(header, version):\n    total += 1\n    return header == "v=" + version'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_py_concatenation_without_minted_part_not_flagged(self) -> None:
+        for code in ('ok = header == "v=" + version', 'ok = "a=" + name == label and total == 1',
+                     'ok = header == "v=" +version', 'ok = "a="+ name == label'):
+            with self.subTest(code=code):
+                self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_py_design_and_signal_not_signatures(self) -> None:
+        code = 'ok = design == signal'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_py_none_check_not_flagged(self) -> None:
+        code = 'ok = signature == None'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_js_undefined_check_not_flagged(self) -> None:
+        code = 'if (signature === undefined) {'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [])
+
+    def test_scan_js_typeof_check_not_flagged(self) -> None:
+        code = 'if (typeof signature !== "string") {'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [])
+
+    def test_scan_py_length_compare_not_flagged(self) -> None:
+        code = 'ok = len(sig) == 64\nbad = len(sig) != len(other)'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_js_length_compare_not_flagged(self) -> None:
+        code = 'const ok = sigBuf.length === expectedBuf.length;'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [])
+
+    def test_scan_py_algorithm_compare_not_flagged(self) -> None:
+        code = 'ok = algo == "sha256"'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_py_comment_compare_ignored(self) -> None:
+        code = '# signature == other'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_py_one_finding_per_line_and_rule(self) -> None:
+        code = 'ok = signature == a or signature == b'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'plain-compare')])
+
+    def test_scan_ts_json_stringify_in_construct_event(self) -> None:
+        code = 'function f(req, s) {\n  return stripe.webhooks.constructEvent(JSON.stringify(req.body), req.headers["stripe-signature"], s);\n}'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(2, 'reserialized-body')])
+
+    def test_scan_js_json_stringify_in_update(self) -> None:
+        code = 'function f(req, s) {\n  const x = crypto.createHmac("sha256", s).update(JSON.stringify(req.body)).digest("hex");\n}'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(2, 'reserialized-body')])
+
+    def test_scan_py_json_dumps_variable_in_hmac_new(self) -> None:
+        code = 'def f(payload, key):\n    text = json.dumps(payload)\n    return hmac.new(key, text.encode(), hashlib.sha256).hexdigest()'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(3, 'reserialized-body')])
+
+    def test_scan_py_json_dumps_in_msg_keyword(self) -> None:
+        code = 'mac = hmac.new(key, msg=json.dumps(p).encode(), digestmod=hashlib.sha256)'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'reserialized-body')])
+
+    def test_scan_py_hmac_class_with_json_dumps(self) -> None:
+        code = 'mac = hmac.HMAC(key, json.dumps(p).encode(), "sha256")'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'reserialized-body')])
+
+    def test_scan_py_update_with_json_dumps(self) -> None:
+        code = 'h.update(json.dumps(p).encode())'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'reserialized-body')])
+
+    def test_unrelated_update_calls_not_flagged(self) -> None:
+        for code in ('function f(payload, serializedBody) {\n  analytics.update(JSON.stringify(payload));\n  client.update(serializedBody);\n}',
+                     'function f(p) {\n  const serializedBody = JSON.stringify(p);\n  client.update(serializedBody);\n}',
+                     'function f(p) {\n  store.get(1).update(JSON.stringify(p));\n}'):
+            with self.subTest(code=code):
+                self.assertEqual(scan(code, 'js'), [])
+        self.assertEqual(scan('def f(p):\n    record.update(json.dumps(p))', 'py'), [])
+
+    def test_update_on_known_hash_objects_flagged(self) -> None:
+        cases = [
+            ('function f(p, s) {\n  const signer = crypto.createHmac("sha256", s);\n  signer.update(JSON.stringify(p));\n}', 'js', 3),
+            ('function f(p, s) {\n  const m = crypto.createHmac("sha256", s);\n  m.update(JSON.stringify(p));\n}', 'js', 3),
+            ('function f(p, s) {\n  crypto.createHmac("sha256", s).update("v1:").update(JSON.stringify(p));\n}', 'js', 2),
+            ('def f(p, k):\n    m = hmac.new(k, digestmod=hashlib.sha256)\n    m.update(json.dumps(p).encode())', 'py', 3),
+            ('def f(p):\n    m = hashlib.sha256()\n    m.update(json.dumps(p).encode())', 'py', 3),
+        ]
+        for code, lang, line in cases:
+            with self.subTest(code=code):
+                self.assertEqual([(f.line, f.rule) for f in scan(code, lang)], [(line, 'reserialized-body')])
+
+    def test_js_class_methods_are_separate_scopes(self) -> None:
+        code = ('class Handler {\n'
+                '  first(p, s) {\n'
+                '    const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  }\n'
+                '  async second(p, h, s) {\n'
+                '    return stripe.webhooks.constructEvent(p, h, s);\n'
+                '  }\n'
+                '}')
+        self.assertEqual(scan(code, 'js'), [])
+        code = ('const handlers = {\n'
+                '  first(p, s) {\n'
+                '    const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  },\n'
+                '  second(p, h, s) {\n'
+                '    return stripe.webhooks.constructEvent(p, h, s);\n'
+                '  },\n'
+                '};')
+        self.assertEqual(scan(code, 'js'), [])
+
+    def test_js_method_keeps_its_own_minted_value(self) -> None:
+        code = ('class Handler {\n'
+                '  handle(p, s) {\n'
+                '    if (p) {\n'
+                '      log(p);\n'
+                '    }\n'
+                '    const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '    return stripe.webhooks.constructEvent(p, h, s);\n'
+                '  }\n'
+                '}')
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(7, 'self-minted-signature')])
+
+    def test_js_unconditional_reassignment_clears_provenance(self) -> None:
+        code = ('function f(req, p, s) {\n'
+                '  let h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  h = req.headers["stripe-signature"];\n'
+                '  let body = JSON.stringify(req.body);\n'
+                '  body = req.rawBody;\n'
+                '  stripe.webhooks.constructEvent(body, h, s);\n'
+                '}')
+        self.assertEqual(scan(code, 'js'), [])
+
+    def test_js_allman_brace_reassignment_clears_provenance(self) -> None:
+        code = ('function f(req, p, s)\n'
+                '{\n'
+                '  let h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  h = req.headers["stripe-signature"];\n'
+                '  stripe.webhooks.constructEvent(p, h, s);\n'
+                '}')
+        self.assertEqual(scan(code, 'js'), [])
+
+    def test_js_method_with_nested_call_parameters_is_new_scope(self) -> None:
+        code = ('class Handler {\n'
+                '  first(p, s) {\n'
+                '    const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  }\n'
+                '  second(req = getRequest(), h, s = load(cfg("k"))) {\n'
+                '    return stripe.webhooks.constructEvent(req.body, h, s);\n'
+                '  }\n'
+                '}')
+        self.assertEqual(scan(code, 'js'), [])
+
+    def test_js_conditional_or_self_reading_reassignment_keeps_provenance(self) -> None:
+        cases = [
+            'function f(req, p, s) {\n  let h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n  if (req.live) {\n    h = req.headers["stripe-signature"];\n  }\n  stripe.webhooks.constructEvent(p, h, s);\n}',
+            'function f(req, p, s) {\n  let h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n  if (req.live)\n    h = req.headers["stripe-signature"];\n  stripe.webhooks.constructEvent(p, h, s);\n}',
+            'function f(req, p, s) {\n  let h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n  h = h.trim();\n  stripe.webhooks.constructEvent(p, h, s);\n}',
+            'function f(req, p, s) {\n  let h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n  h = req.headers["x"]; h = h + "";\n  stripe.webhooks.constructEvent(p, h, s);\n}',
+        ]
+        for code in cases:
+            with self.subTest(code=code):
+                rules = [f.rule for f in scan(code, 'js')]
+                self.assertIn('self-minted-signature', rules)
+
+    def test_scan_py_raw_body_not_flagged(self) -> None:
+        code = 'mac = hmac.new(key, raw, hashlib.sha256)'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_py_json_dumps_elsewhere_not_flagged(self) -> None:
+        code = 'log(json.dumps(payload))'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_py_json_loads_not_flagged(self) -> None:
+        code = 'data = json.loads(body)\nmac = hmac.new(key, body, hashlib.sha256)'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_two_rules_on_one_line_in_rule_order(self) -> None:
+        code = 'function f(b, s) {\n  const h = stripe.webhooks.generateTestHeaderString({ payload: b, secret: s });\n  return stripe.webhooks.constructEvent(JSON.stringify(b), h, s);\n}'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(3, 'self-minted-signature'), (3, 'reserialized-body')])
+
+    def test_scan_findings_sorted_by_line(self) -> None:
+        code = 'secret = ""\n\n\ndef f(signature, other):\n    return signature == other\n\n\ntoken_secret = os.getenv("X", "y")'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'empty-or-default-secret'), (5, 'plain-compare'), (8, 'empty-or-default-secret')])
+
+    def test_scan_line_numbers_count_blank_and_comment_lines(self) -> None:
+        code = "\n\n# note\n\nsecret = ''"
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(5, 'empty-or-default-secret')])
+
+    def test_scan_crlf_lines_same_result(self) -> None:
+        code = 'x = 1\r\nsecret = ""\r\n'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(2, 'empty-or-default-secret')])
+
+    def test_scan_overlong_line_not_examined(self) -> None:
+        code = 'secret = ""' + " " * 1990
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [])
+
+    def test_scan_line_of_exactly_2000_characters_examined(self) -> None:
+        code = 'secret = ""' + " " * 1989
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(1, 'empty-or-default-secret')])
+
+    def test_inline_signing_in_verifier_call_is_self_minted(self) -> None:
+        cases = [
+            ('function f(p, s) {\n  return stripe.webhooks.constructEvent(p, stripe.webhooks.generateTestHeaderString({ payload: p, secret: s }), s);\n}', 'js', 2),
+            ('def f(k, b):\n    return hmac.compare_digest(hmac.new(k, b, hashlib.sha256).digest(), hmac.new(k, b, hashlib.sha256).digest())', 'py', 2),
+            ('def f(k, b):\n    expected = hmac.new(k, b, hashlib.sha256).hexdigest()\n    return hmac.compare_digest(expected, hmac.new(k, b, hashlib.sha256).hexdigest())', 'py', 3),
+        ]
+        for code, lang, line in cases:
+            with self.subTest(code=code):
+                self.assertEqual([(f.line, f.rule) for f in scan(code, lang)], [(line, 'self-minted-signature')])
+
+    def test_inline_signing_against_request_header_not_flagged(self) -> None:
+        code = 'def f(request, k, b):\n    return hmac.compare_digest(hmac.new(k, b, hashlib.sha256).hexdigest(), request.headers["X-Sig"])'
+        self.assertEqual(scan(code, 'py'), [])
+        code = 'function f(req, s) {\n  return stripe.webhooks.constructEvent(req.rawBody, req.headers["stripe-signature"], s);\n}'
+        self.assertEqual(scan(code, 'js'), [])
+
+    def test_js_outer_scope_resumes_after_nested_callback(self) -> None:
+        code = ('function handle(p, s, items) {\n'
+                '  const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  items.forEach((item) => {\n'
+                '    log(item);\n'
+                '  });\n'
+                '  return stripe.webhooks.constructEvent(p, h, s);\n'
+                '}')
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(6, 'self-minted-signature')])
+        code = ('function handle(p, s, items) {\n'
+                '  const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  items.forEach(function (item) { log(item); });\n'
+                '  const ids = items.map(item => item.id);\n'
+                '  return stripe.webhooks.constructEvent(p, h, s);\n'
+                '}')
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'js')], [(5, 'self-minted-signature')])
+
+    def test_js_nested_callback_keeps_its_own_scope(self) -> None:
+        code = ('function handle(p, s, run) {\n'
+                '  run(() => {\n'
+                '    const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  }, function (err) {\n'
+                '    log(err);\n'
+                '  });\n'
+                '  const h = getHeader();\n'
+                '  return stripe.webhooks.constructEvent(p, h, s);\n'
+                '}')
+        self.assertEqual(scan(code, 'js'), [])
+
+    def test_compare_operators_inside_strings_not_flagged(self) -> None:
+        cases = [
+            ('def f():\n    message = "signature == expected"\n    return message', 'py'),
+            ('function f() {\n  throw new Error("signature !== expected");\n}', 'js'),
+            ("function f() {\n  log('sig == digest');\n}", 'js'),
+        ]
+        for code, lang in cases:
+            with self.subTest(code=code):
+                self.assertEqual(scan(code, lang), [])
+        code = 'def f(sig):\n    return sig == "abc"'
+        self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(2, 'plain-compare')])
+
+    def test_compare_inside_interpolation_flagged(self) -> None:
+        cases = [
+            ('def f(signature, expected):\n    log(f"{signature == expected}")', 'py'),
+            ('def f(signature, expected):\n    log(rf"ok {signature != expected}")', 'py'),
+            ('function f(signature, expected) {\n  log(`${signature === expected}`);\n}', 'js'),
+            ('function f(signature, expected) {\n  log(`a ${foo(signature) !== expected} b`);\n}', 'js'),
+        ]
+        for code, lang in cases:
+            with self.subTest(code=code):
+                self.assertEqual([(f.line, f.rule) for f in scan(code, lang)], [(2, 'plain-compare')])
+
+    def test_compare_in_literal_text_of_interpolated_string_not_flagged(self) -> None:
+        cases = [
+            ('def f():\n    log(f"{{signature == expected}}")', 'py'),
+            ('def f(x):\n    log(f"{x} signature == expected")', 'py'),
+            ('function f(x) {\n  log(`${x} signature === expected`);\n}', 'js'),
+            ('def f():\n    log(xf"signature == expected")', 'py'),
+        ]
+        for code, lang in cases:
+            with self.subTest(code=code):
+                self.assertEqual(scan(code, lang), [])
+
+    def test_reserialized_body_through_intermediate_assignment(self) -> None:
+        cases = [
+            ('def f(k, payload):\n    text = json.dumps(payload)\n    encoded = text.encode()\n    return hmac.new(k, encoded, hashlib.sha256)', 'py', 4),
+            ('function f(s, p) {\n  const text = JSON.stringify(p);\n  const buf = Buffer.from(text);\n  return crypto.createHmac("sha256", s).update(buf);\n}', 'js', 4),
+        ]
+        for code, lang, line in cases:
+            with self.subTest(code=code):
+                self.assertEqual([(f.line, f.rule) for f in scan(code, lang)], [(line, 'reserialized-body')])
+
+
+    def test_empty_template_and_prefixed_string_secrets_flagged(self) -> None:
+        cases = [
+            ('const webhookSecret = ``;', 'js'),
+            ('WEBHOOK_SECRET = b""', 'py'),
+            ("WEBHOOK_SECRET = rb''", 'py'),
+            ('WEBHOOK_SECRET = U""', 'py'),
+            ('WEBHOOK_SECRET = """"""', 'py'),
+        ]
+        for code, lang in cases:
+            with self.subTest(code=code):
+                self.assertEqual([(f.line, f.rule) for f in scan(code, lang)], [(1, 'empty-or-default-secret')])
+        for code, lang in (('const webhookSecret = `${x}`;', 'js'), ('WEBHOOK_SECRET = b"k"', 'py')):
+            with self.subTest(code=code):
+                self.assertEqual(scan(code, lang), [])
+
+    def test_hashlib_constructor_with_reserialized_body_flagged(self) -> None:
+        cases = [
+            ('def f(secret, payload, sig):\n'
+             '    digest = hashlib.sha256(secret + json.dumps(payload).encode()).hexdigest()\n'
+             '    return hmac.compare_digest(digest, sig)', 2),
+            ('def f(payload):\n    text = json.dumps(payload)\n'
+             '    return hashlib.new("sha256", text.encode()).hexdigest()', 3),
+        ]
+        for code, line in cases:
+            with self.subTest(code=code):
+                self.assertEqual([(f.line, f.rule) for f in scan(code, 'py')], [(line, 'reserialized-body')])
+        self.assertEqual(scan('def f(raw):\n    return hashlib.sha256(raw).hexdigest()', 'py'), [])
+
+    def test_minted_provenance_follows_simple_aliases(self) -> None:
+        js = ('function f(s, b) {\n'
+              '  const made = crypto.createHmac("sha256", s).update(b).digest("hex");\n'
+              '  const supplied = made;\n'
+              '  return crypto.timingSafeEqual(Buffer.from(made), Buffer.from(supplied));\n}')
+        py = ('def f(k, b):\n    made = hmac.new(k, b).hexdigest()\n    supplied = made.lower()\n'
+              '    return hmac.compare_digest(made, supplied)')
+        self.assertEqual([(f.line, f.rule) for f in scan(js, 'js')], [(4, 'self-minted-signature')])
+        self.assertEqual([(f.line, f.rule) for f in scan(py, 'py')], [(4, 'self-minted-signature')])
+        # A value read from the request is not an alias of a minted one.
+        clean = ('def f(k, b, req):\n    made = hmac.new(k, b).hexdigest()\n'
+                 '    supplied = req.headers["X"]\n    return hmac.compare_digest(made, supplied)')
+        self.assertEqual(scan(clean, 'py'), [])
