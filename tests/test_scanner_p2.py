@@ -1,0 +1,148 @@
+"""Regression tests for Codex P2 findings on the line scanner."""
+import unittest
+
+from webhook_verify_scan.scan import scan
+
+
+def rules(code: str, lang: str):
+    return [(f.line, f.rule) for f in scan(code, lang)]
+
+
+class QuotedBracesInInterpolationTests(unittest.TestCase):
+    def test_quoted_closing_brace_does_not_end_interpolation(self) -> None:
+        cases = [
+            ('def f(signature):\n    log(f"{\'}\' == signature}")', 'py'),
+            ('function f(signature) {\n  log(`${"}" === signature}`);\n}', 'js'),
+            ("function f(signature) {\n  log(`${'}' !== signature}`);\n}", 'js'),
+        ]
+        for code, lang in cases:
+            with self.subTest(code=code):
+                self.assertEqual(rules(code, lang), [(2, 'plain-compare')])
+
+    def test_quoted_brace_then_literal_text_still_masked(self) -> None:
+        code = 'def f(x):\n    log(f"{x + \'}\'} signature == expected")'
+        self.assertEqual(scan(code, 'py'), [])
+
+
+class RegexBracesInScopeTests(unittest.TestCase):
+    def test_regex_brace_in_callback_does_not_keep_scope_open(self) -> None:
+        for regex in (r'/\{/', r'/[{]/g', r'/\{\{/', r'/"{/'):
+            code = ('function handle(p, s, items, req) {\n'
+                    '  items.forEach((item) => {\n'
+                    '    const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                    '    log(' + regex + '.test(item));\n'
+                    '  });\n'
+                    '  const h = req.headers["stripe-signature"];\n'
+                    '  return stripe.webhooks.constructEvent(p, h, s);\n'
+                    '}')
+            with self.subTest(regex=regex):
+                self.assertEqual(scan(code, 'js'), [])
+
+    def test_division_is_not_a_regex(self) -> None:
+        code = ('function handle(p, s, items, a, b) {\n'
+                '  const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  items.forEach((item) => { log(a / b / 2); });\n'
+                '  return stripe.webhooks.constructEvent(p, h, s);\n'
+                '}')
+        self.assertEqual(rules(code, 'js'), [(4, 'self-minted-signature')])
+
+
+class SigningNameInStringTests(unittest.TestCase):
+    def test_signing_name_in_string_argument_not_self_minted(self) -> None:
+        cases = [
+            ('function f(p, req, s) {\n  return stripe.webhooks.constructEvent(p, req.headers.get("generateTestHeaderString("), s);\n}', 'js'),
+            ("def f(k, req):\n    return hmac.compare_digest(req.headers['hmac.new('], req.headers['x.digest('])", 'py'),
+        ]
+        for code, lang in cases:
+            with self.subTest(code=code):
+                self.assertEqual(scan(code, lang), [])
+
+    def test_signing_call_inside_interpolation_still_self_minted(self) -> None:
+        code = 'function f(p, s) {\n  return stripe.webhooks.constructEvent(p, `${stripe.webhooks.generateTestHeaderString({ payload: p, secret: s })}`, s);\n}'
+        self.assertEqual(rules(code, 'js'), [(2, 'self-minted-signature')])
+
+
+class TemplateProvenanceTests(unittest.TestCase):
+    def test_template_reassignment_keeps_minted_value(self) -> None:
+        code = ('function f(p, s) {\n'
+                '  let h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  h = `${h}`;\n'
+                '  return stripe.webhooks.constructEvent(p, h, s);\n'
+                '}')
+        self.assertEqual(rules(code, 'js'), [(4, 'self-minted-signature')])
+
+    def test_template_alias_of_minted_value_is_minted(self) -> None:
+        code = ('function f(p, s) {\n'
+                '  const made = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  const h = `t=${made}`;\n'
+                '  return stripe.webhooks.constructEvent(p, h, s);\n'
+                '}')
+        self.assertEqual(rules(code, 'js'), [(4, 'self-minted-signature')])
+
+    def test_template_of_request_value_clears_provenance(self) -> None:
+        code = ('function f(p, s, req) {\n'
+                '  let h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  h = `${req.headers["stripe-signature"]}`;\n'
+                '  return stripe.webhooks.constructEvent(p, h, s);\n'
+                '}')
+        self.assertEqual(scan(code, 'js'), [])
+
+
+class PropertyHasherTests(unittest.TestCase):
+    def test_hasher_stored_in_property(self) -> None:
+        cases = [
+            ('class V {\n  verify(p, s) {\n    this.ctx = crypto.createHmac("sha256", s);\n    this.ctx.update(JSON.stringify(p));\n  }\n}', 'js', 4),
+            ('class V:\n    def verify(self, p, k):\n        self.ctx = hashlib.sha256()\n        self.ctx.update(json.dumps(p).encode())', 'py', 4),
+            ('class V:\n    def verify(self, p, k):\n        self.ctx = hmac.new(k, digestmod=hashlib.sha256)\n        self.ctx.update(json.dumps(p).encode())', 'py', 4),
+        ]
+        for code, lang, line in cases:
+            with self.subTest(code=code):
+                self.assertEqual(rules(code, lang), [(line, 'reserialized-body')])
+
+    def test_non_hasher_property_update_not_flagged(self) -> None:
+        code = 'class V {\n  save(p) {\n    this.ctx = new Map();\n    this.ctx.update(JSON.stringify(p));\n  }\n}'
+        self.assertEqual(scan(code, 'js'), [])
+
+
+    def test_property_overwritten_with_non_hasher_clears_provenance(self) -> None:
+        cases = [
+            ('class V {\n  verify(p, s) {\n    this.ctx = crypto.createHmac("sha256", s);\n    this.ctx = new Map();\n    this.ctx.update(JSON.stringify(p));\n  }\n}', 'js'),
+            ('class V:\n    def verify(self, p, k):\n        self.ctx = hashlib.sha256()\n        self.ctx = {}\n        self.ctx.update(json.dumps(p).encode())', 'py'),
+        ]
+        for code, lang in cases:
+            with self.subTest(code=code):
+                self.assertEqual(scan(code, lang), [])
+
+    def test_property_overwrite_that_keeps_hasher_keeps_provenance(self) -> None:
+        cases = [
+            # Conditional overwrite: provenance may survive.
+            ('class V {\n  verify(p, s, f) {\n    this.ctx = crypto.createHmac("sha256", s);\n    if (f) this.ctx = new Map();\n    this.ctx.update(JSON.stringify(p));\n  }\n}', 'js', 5),
+            ('class V:\n    def verify(self, p, k, f):\n        self.ctx = hashlib.sha256()\n        if f:\n            self.ctx = {}\n        self.ctx.update(json.dumps(p).encode())', 'py', 6),
+            # Reads the old value.
+            ('class V {\n  verify(p, s) {\n    this.ctx = crypto.createHmac("sha256", s);\n    this.ctx = wrap(this.ctx);\n    this.ctx.update(JSON.stringify(p));\n  }\n}', 'js', 5),
+            ('class V:\n    def verify(self, p, k):\n        self.ctx = hashlib.sha256()\n        self.ctx = self.ctx.copy()\n        self.ctx.update(json.dumps(p).encode())', 'py', 5),
+        ]
+        for code, lang, line in cases:
+            with self.subTest(code=code):
+                self.assertEqual(rules(code, lang), [(line, 'reserialized-body')])
+
+class QuotedMethodNameTests(unittest.TestCase):
+    def test_quoted_and_computed_method_names_start_scope(self) -> None:
+        for header in ('"verify"(p, h, s) {', "'verify'(p, h, s) {", '["verify"](p, h, s) {',
+                       '[VERIFY](p, h, s) {', 'async "verify"(p, h, s) {'):
+            # An object-literal method inside a function that minted h: the
+            # method's own parameter h must not inherit that provenance.
+            code = ('function make(p, s) {\n'
+                    '  const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                    '  return {\n'
+                    '    ' + header + '\n'
+                    '      return stripe.webhooks.constructEvent(p, h, s);\n'
+                    '    },\n'
+                    '  };\n'
+                    '}')
+            with self.subTest(header=header):
+                self.assertEqual(scan(code, 'js'), [])
+
+
+if __name__ == '__main__':
+    unittest.main()
