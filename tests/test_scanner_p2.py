@@ -1,0 +1,390 @@
+"""Regression tests for Codex P2 findings on the line scanner."""
+import unittest
+
+from webhook_verify_scan.scan import scan
+
+
+def rules(code: str, lang: str):
+    return [(f.line, f.rule) for f in scan(code, lang)]
+
+
+class QuotedBracesInInterpolationTests(unittest.TestCase):
+    def test_quoted_closing_brace_does_not_end_interpolation(self) -> None:
+        cases = [
+            ('def f(signature):\n    log(f"{\'}\' == signature}")', 'py'),
+            ('function f(signature) {\n  log(`${"}" === signature}`);\n}', 'js'),
+            ("function f(signature) {\n  log(`${'}' !== signature}`);\n}", 'js'),
+        ]
+        for code, lang in cases:
+            with self.subTest(code=code):
+                self.assertEqual(rules(code, lang), [(2, 'plain-compare')])
+
+    def test_quoted_brace_then_literal_text_still_masked(self) -> None:
+        code = 'def f(x):\n    log(f"{x + \'}\'} signature == expected")'
+        self.assertEqual(scan(code, 'py'), [])
+
+
+class RegexBracesInScopeTests(unittest.TestCase):
+    def test_regex_brace_in_callback_does_not_keep_scope_open(self) -> None:
+        for regex in (r'/\{/', r'/[{]/g', r'/\{\{/', r'/"{/'):
+            code = ('function handle(p, s, items, req) {\n'
+                    '  items.forEach((item) => {\n'
+                    '    const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                    '    log(' + regex + '.test(item));\n'
+                    '  });\n'
+                    '  const h = req.headers["stripe-signature"];\n'
+                    '  return stripe.webhooks.constructEvent(p, h, s);\n'
+                    '}')
+            with self.subTest(regex=regex):
+                self.assertEqual(scan(code, 'js'), [])
+
+    def test_division_is_not_a_regex(self) -> None:
+        code = ('function handle(p, s, items, a, b) {\n'
+                '  const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  items.forEach((item) => { log(a / b / 2); });\n'
+                '  return stripe.webhooks.constructEvent(p, h, s);\n'
+                '}')
+        self.assertEqual(rules(code, 'js'), [(4, 'self-minted-signature')])
+
+
+class SigningNameInStringTests(unittest.TestCase):
+    def test_signing_name_in_string_argument_not_self_minted(self) -> None:
+        cases = [
+            ('function f(p, req, s) {\n  return stripe.webhooks.constructEvent(p, req.headers.get("generateTestHeaderString("), s);\n}', 'js'),
+            ("def f(k, req):\n    return hmac.compare_digest(req.headers['hmac.new('], req.headers['x.digest('])", 'py'),
+        ]
+        for code, lang in cases:
+            with self.subTest(code=code):
+                self.assertEqual(scan(code, lang), [])
+
+    def test_signing_call_inside_interpolation_still_self_minted(self) -> None:
+        code = 'function f(p, s) {\n  return stripe.webhooks.constructEvent(p, `${stripe.webhooks.generateTestHeaderString({ payload: p, secret: s })}`, s);\n}'
+        self.assertEqual(rules(code, 'js'), [(2, 'self-minted-signature')])
+
+
+class TemplateProvenanceTests(unittest.TestCase):
+    def test_template_reassignment_keeps_minted_value(self) -> None:
+        code = ('function f(p, s) {\n'
+                '  let h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  h = `${h}`;\n'
+                '  return stripe.webhooks.constructEvent(p, h, s);\n'
+                '}')
+        self.assertEqual(rules(code, 'js'), [(4, 'self-minted-signature')])
+
+    def test_template_alias_of_minted_value_is_minted(self) -> None:
+        code = ('function f(p, s) {\n'
+                '  const made = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  const h = `t=${made}`;\n'
+                '  return stripe.webhooks.constructEvent(p, h, s);\n'
+                '}')
+        self.assertEqual(rules(code, 'js'), [(4, 'self-minted-signature')])
+
+    def test_template_of_request_value_clears_provenance(self) -> None:
+        code = ('function f(p, s, req) {\n'
+                '  let h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  h = `${req.headers["stripe-signature"]}`;\n'
+                '  return stripe.webhooks.constructEvent(p, h, s);\n'
+                '}')
+        self.assertEqual(scan(code, 'js'), [])
+
+
+class PropertyHasherTests(unittest.TestCase):
+    def test_hasher_stored_in_property(self) -> None:
+        cases = [
+            ('class V {\n  verify(p, s) {\n    this.ctx = crypto.createHmac("sha256", s);\n    this.ctx.update(JSON.stringify(p));\n  }\n}', 'js', 4),
+            ('class V:\n    def verify(self, p, k):\n        self.ctx = hashlib.sha256()\n        self.ctx.update(json.dumps(p).encode())', 'py', 4),
+            ('class V:\n    def verify(self, p, k):\n        self.ctx = hmac.new(k, digestmod=hashlib.sha256)\n        self.ctx.update(json.dumps(p).encode())', 'py', 4),
+        ]
+        for code, lang, line in cases:
+            with self.subTest(code=code):
+                self.assertEqual(rules(code, lang), [(line, 'reserialized-body')])
+
+    def test_non_hasher_property_update_not_flagged(self) -> None:
+        code = 'class V {\n  save(p) {\n    this.ctx = new Map();\n    this.ctx.update(JSON.stringify(p));\n  }\n}'
+        self.assertEqual(scan(code, 'js'), [])
+
+
+    def test_property_overwritten_with_non_hasher_clears_provenance(self) -> None:
+        cases = [
+            ('class V {\n  verify(p, s) {\n    this.ctx = crypto.createHmac("sha256", s);\n    this.ctx = new Map();\n    this.ctx.update(JSON.stringify(p));\n  }\n}', 'js'),
+            ('class V:\n    def verify(self, p, k):\n        self.ctx = hashlib.sha256()\n        self.ctx = {}\n        self.ctx.update(json.dumps(p).encode())', 'py'),
+        ]
+        for code, lang in cases:
+            with self.subTest(code=code):
+                self.assertEqual(scan(code, lang), [])
+
+    def test_property_overwrite_that_keeps_hasher_keeps_provenance(self) -> None:
+        cases = [
+            # Conditional overwrite: provenance may survive.
+            ('class V {\n  verify(p, s, f) {\n    this.ctx = crypto.createHmac("sha256", s);\n    if (f) this.ctx = new Map();\n    this.ctx.update(JSON.stringify(p));\n  }\n}', 'js', 5),
+            ('class V:\n    def verify(self, p, k, f):\n        self.ctx = hashlib.sha256()\n        if f:\n            self.ctx = {}\n        self.ctx.update(json.dumps(p).encode())', 'py', 6),
+            # Reads the old value.
+            ('class V {\n  verify(p, s) {\n    this.ctx = crypto.createHmac("sha256", s);\n    this.ctx = wrap(this.ctx);\n    this.ctx.update(JSON.stringify(p));\n  }\n}', 'js', 5),
+            ('class V:\n    def verify(self, p, k):\n        self.ctx = hashlib.sha256()\n        self.ctx = self.ctx.copy()\n        self.ctx.update(json.dumps(p).encode())', 'py', 5),
+        ]
+        for code, lang, line in cases:
+            with self.subTest(code=code):
+                self.assertEqual(rules(code, lang), [(line, 'reserialized-body')])
+
+class QuotedMethodNameTests(unittest.TestCase):
+    def test_quoted_and_computed_method_names_start_scope(self) -> None:
+        for header in ('"verify"(p, h, s) {', "'verify'(p, h, s) {", '["verify"](p, h, s) {',
+                       '[VERIFY](p, h, s) {', 'async "verify"(p, h, s) {'):
+            # An object-literal method inside a function that minted h: the
+            # method's own parameter h must not inherit that provenance.
+            code = ('function make(p, s) {\n'
+                    '  const h = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                    '  return {\n'
+                    '    ' + header + '\n'
+                    '      return stripe.webhooks.constructEvent(p, h, s);\n'
+                    '    },\n'
+                    '  };\n'
+                    '}')
+            with self.subTest(header=header):
+                self.assertEqual(scan(code, 'js'), [])
+
+
+
+class ExportedDeclarationTests(unittest.TestCase):
+    def test_exported_const_default_secret_is_found(self) -> None:
+        for decl in ('export const', 'export let', 'export var'):
+            code = '%s webhookSecret = process.env.WEBHOOK_SECRET || "dev";' % decl
+            with self.subTest(decl=decl):
+                self.assertEqual(rules(code, 'js'), [(1, 'empty-or-default-secret')])
+
+    def test_exported_typed_const_empty_secret_is_found(self) -> None:
+        code = 'export const webhookSecret: string = "";'
+        self.assertEqual(rules(code, 'js'), [(1, 'empty-or-default-secret')])
+
+
+class NestedCallOperandTests(unittest.TestCase):
+    def test_left_call_with_comma_keeps_whole_operand(self) -> None:
+        code = ('def f(request, expected):\n'
+                '    if request.headers.get("X-Signature", "") == expected:\n'
+                '        return True')
+        self.assertEqual(rules(code, 'py'), [(2, 'plain-compare')])
+
+    def test_both_operand_orders_agree(self) -> None:
+        for line in ('req.get("X-Signature", "") === expected',
+                     'expected === req.get("X-Signature", "")'):
+            code = 'function f(req, expected) {\n  if (%s) { return 1; }\n}' % line
+            with self.subTest(line=line):
+                self.assertEqual(rules(code, 'js'), [(2, 'plain-compare')])
+
+    def test_bracketed_index_with_comma_on_left(self) -> None:
+        code = ('def f(headers, expected):\n'
+                '    return pick(headers, "x-signature")[0] == expected')
+        self.assertEqual(rules(code, 'py'), [(2, 'plain-compare')])
+
+
+class FStringMintedProvenanceTests(unittest.TestCase):
+    def test_minted_value_inside_fstrings_is_self_minted(self) -> None:
+        base = ('import hmac, hashlib\n'
+                'def f(secret, body):\n'
+                '    made = hmac.new(secret, body, hashlib.sha256).hexdigest()\n')
+        for call in ('hmac.compare_digest(f"{made}", f"sha256={made}")',
+                     'hmac.compare_digest(rf"{made}", made)',
+                     'hmac.compare_digest(F"v1={made}", made)'):
+            with self.subTest(call=call):
+                self.assertEqual(rules(base + '    return ' + call, 'py'),
+                                 [(4, 'self-minted-signature')])
+
+    def test_header_in_fstring_is_not_minted(self) -> None:
+        code = ('import hmac, hashlib\n'
+                'def f(secret, body, header):\n'
+                '    made = hmac.new(secret, body, hashlib.sha256).hexdigest()\n'
+                '    return hmac.compare_digest(f"{header}", made)')
+        self.assertEqual(rules(code, 'py'), [])
+
+
+class SignatureMetadataCompareTests(unittest.TestCase):
+    def test_metadata_comparisons_are_not_plain_compare(self) -> None:
+        for line in ('signature_algorithm == "sha256"',
+                     'signature_version == supported_version',
+                     'digest_size == expected_size',
+                     'sigVersion !== "v1"',
+                     'SIGNATURE_SCHEME != scheme',
+                     'signatureALG == supportedALG',
+                     'signature_Algorithm == expected',
+                     'Signature_ALGORITHM == expected',
+                     'digestSIZE == 32',
+                     'sigLEN != expected_len',
+                     'HMACType == expected_type'):
+            with self.subTest(line=line):
+                self.assertEqual(rules('def f(x):\n    return ' + line, 'py'), [])
+
+    def test_signature_values_are_still_plain_compare(self) -> None:
+        for line in ('signature == expected',
+                     'expected_digest == received',
+                     'request.headers.get("X-Signature-Version", "") == expected',
+                     'signature_algorithm == "sha256" and signature == expected',
+                     'signatureALGx == expected',
+                     'SIGNATURE == expected',
+                     'signaturealg == expected'):
+            with self.subTest(line=line):
+                self.assertEqual(rules('def f(x):\n    return ' + line, 'py'), [(2, 'plain-compare')])
+
+
+class NextLineMethodBraceTests(unittest.TestCase):
+    """A method header whose body `{` starts the next line is its own scope."""
+
+    def test_next_line_brace_method_does_not_inherit_minted_value(self) -> None:
+        for header in ('second(p, sig, s)', 'async second(p, sig, s)', 'second(p: string, sig: string, s: string): Event',
+                       '"second"(p, sig, s)', 'static second<T>(p, sig, s)'):
+            code = ('class Handler {\n'
+                    '  first(p, s)\n'
+                    '  {\n'
+                    '    const sig = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                    '    return sig;\n'
+                    '  }\n'
+                    '  ' + header + '\n'
+                    '  {\n'
+                    '    return stripe.webhooks.constructEvent(p, sig, s);\n'
+                    '  }\n'
+                    '}')
+            with self.subTest(header=header):
+                self.assertEqual(scan(code, 'js'), [])
+
+    def test_next_line_brace_method_still_reports_its_own_minted_value(self) -> None:
+        code = ('class Handler {\n'
+                '  handle(p, s)\n'
+                '  {\n'
+                '    const sig = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '    return stripe.webhooks.constructEvent(p, sig, s);\n'
+                '  }\n'
+                '}')
+        self.assertEqual(rules(code, 'js'), [(5, 'self-minted-signature')])
+
+    def test_call_statement_without_next_line_brace_is_not_a_scope(self) -> None:
+        # A plain call line followed by code is no method header, so the
+        # minted value stays in scope and the self-mint is still reported.
+        code = ('function f(p, s) {\n'
+                '  const sig = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                '  prepare(p, s)\n'
+                '  return stripe.webhooks.constructEvent(p, sig, s);\n'
+                '}')
+        self.assertEqual(rules(code, 'js'), [(4, 'self-minted-signature')])
+
+    def test_call_statement_before_standalone_block_is_not_a_scope(self) -> None:
+        # In a function body, `prepare(p, s)` then a `{` line is a call and a
+        # plain block. The block keeps the function's minted value in scope.
+        for opener in ('function f(p, s) {', 'const f = (p, s) => {', 'if (ok) {'):
+            code = (opener + '\n'
+                    '  const sig = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                    '  prepare(p, s)\n'
+                    '  {\n'
+                    '    stripe.webhooks.constructEvent(p, sig, s);\n'
+                    '  }\n'
+                    '}')
+            with self.subTest(opener=opener):
+                self.assertEqual(rules(code, 'js'), [(5, 'self-minted-signature')])
+
+    def test_module_level_call_before_block_is_not_a_scope(self) -> None:
+        code = ('const sig = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                'prepare(p, s)\n'
+                '{\n'
+                '  stripe.webhooks.constructEvent(p, sig, s);\n'
+                '}')
+        self.assertEqual(rules(code, 'js'), [(4, 'self-minted-signature')])
+
+    def test_object_literal_next_line_brace_method_is_a_scope(self) -> None:
+        for opener in ('const handlers = {', 'module.exports = {', 'export default {', 'register({',
+                       'class Handler extends Base\n{'):
+            code = (opener + '\n'
+                    '  first(p, s)\n'
+                    '  {\n'
+                    '    const sig = stripe.webhooks.generateTestHeaderString({ payload: p, secret: s });\n'
+                    '    return sig;\n'
+                    '  },\n'
+                    '  second(p, sig, s)\n'
+                    '  {\n'
+                    '    return stripe.webhooks.constructEvent(p, sig, s);\n'
+                    '  }\n'
+                    '}')
+            with self.subTest(opener=opener):
+                self.assertEqual(scan(code, 'js'), [])
+
+
+class MaskedMintProvenanceTests(unittest.TestCase):
+    """A signing-call name only inside a string literal mints nothing."""
+
+    def test_signing_name_in_string_does_not_mint(self) -> None:
+        for rhs in ('req.headers["generateTestHeaderString("]', "req.headers['createHmac(']",
+                    '`hmac.new(`'):
+            code = ('function f(req, p, s) {\n'
+                    '  const supplied = ' + rhs + ';\n'
+                    '  return stripe.webhooks.constructEvent(p, supplied, s);\n'
+                    '}')
+            with self.subTest(rhs=rhs):
+                self.assertEqual(scan(code, 'js'), [])
+        code = ('def f(req, p, s):\n'
+                '    supplied = req.headers["hmac.new("]\n'
+                '    return stripe.Webhook.construct_event(p, supplied, s)')
+        self.assertEqual(scan(code, 'py'), [])
+
+    def test_real_signing_call_still_mints(self) -> None:
+        code = ('function f(p, s) {\n'
+                '  const supplied = stripe.webhooks.generateTestHeaderString({ payload: p, secret: "x(" });\n'
+                '  return stripe.webhooks.constructEvent(p, supplied, s);\n'
+                '}')
+        self.assertEqual(rules(code, 'js'), [(3, 'self-minted-signature')])
+
+
+
+class PrefixedFallbackLiteralTests(unittest.TestCase):
+    # Codex r4797184916: a prefixed literal fallback is still a literal secret.
+    def test_prefixed_literal_fallbacks_are_reported(self) -> None:
+        for rhs in ('os.getenv("WEBHOOK_SECRET", b"")', 'os.getenv("WEBHOOK_SECRET", r"dev")',
+                    'os.environ.get("WEBHOOK_SECRET", default=rb\'x\')', 'os.getenv("WEBHOOK_SECRET") or b""',
+                    'os.getenv("WEBHOOK_SECRET") or R\'dev\''):
+            with self.subTest(rhs=rhs):
+                self.assertEqual(rules('WEBHOOK_SECRET = ' + rhs, 'py'), [(1, 'empty-or-default-secret')])
+
+    def test_non_literal_fallbacks_stay_clean(self) -> None:
+        for rhs in ('os.getenv("WEBHOOK_SECRET", load())', 'os.getenv("WEBHOOK_SECRET") or bdefault'):
+            with self.subTest(rhs=rhs):
+                self.assertEqual(scan('WEBHOOK_SECRET = ' + rhs, 'py'), [])
+
+    # Codex r4797284650: an interpolated f-string fallback is computed, not a literal.
+    def test_interpolated_fstring_fallbacks_stay_clean(self) -> None:
+        for rhs in ('os.getenv("WEBHOOK_SECRET", f"{load_secret()}")',
+                    'os.getenv("WEBHOOK_SECRET") or rf"{prefix}-{load_secret()}"',
+                    'os.environ.get("WEBHOOK_SECRET", default=F\'{vault.read()}\')',
+                    'os.getenv("WEBHOOK_SECRET") or fr"x{{y}}{load()}"'):
+            with self.subTest(rhs=rhs):
+                self.assertEqual(scan('WEBHOOK_SECRET = ' + rhs, 'py'), [])
+
+    def test_constant_fstring_fallbacks_are_reported(self) -> None:
+        for rhs in ('os.getenv("WEBHOOK_SECRET", f"dev")', 'os.getenv("WEBHOOK_SECRET") or rf\'dev-{{x}}\'',
+                    'os.getenv("WEBHOOK_SECRET") or f""'):
+            with self.subTest(rhs=rhs):
+                self.assertEqual(rules('WEBHOOK_SECRET = ' + rhs, 'py'), [(1, 'empty-or-default-secret')])
+
+
+class StandaloneValueLiteralTests(unittest.TestCase):
+    # Codex r4797184927: an enum or event name literal is not a signature.
+    def test_value_literal_operands_are_not_signatures(self) -> None:
+        cases = [
+            ('def f(event_type):\n    if event_type == "signature":\n        return 1', 'py'),
+            ("def f(kind):\n    return kind != b'digest'", 'py'),
+            ('function f(event) {\n  if (event.type === "signature.created") { return 1; }\n}', 'js'),
+            ("function f(event) {\n  return ('signature.updated') !== event.type;\n}", 'js'),
+            ('function f(event) {\n  return event.type === `signature.created`;\n}', 'js'),
+        ]
+        for code, lang in cases:
+            with self.subTest(code=code):
+                self.assertEqual(scan(code, lang), [])
+
+    def test_accessor_and_interpolated_strings_still_count(self) -> None:
+        cases = [
+            ('def f(request, expected):\n    return request.headers.get("X-Signature") == expected', 'py'),
+            ('function f(req, expected) {\n  return req.headers["x-signature"] === expected;\n}', 'js'),
+            ('function f(sig, expected) {\n  return `${sig}` === expected;\n}', 'js'),
+            ('def f(sig, expected):\n    return f"{sig}" == expected', 'py'),
+        ]
+        for code, lang in cases:
+            with self.subTest(code=code):
+                self.assertEqual(rules(code, lang), [(2, 'plain-compare')])
+
+if __name__ == '__main__':
+    unittest.main()
