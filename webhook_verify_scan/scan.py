@@ -1,0 +1,1067 @@
+import ast
+import itertools
+import re
+from typing import Callable, Dict, List, NamedTuple, Optional, Set, Tuple
+
+RULES = ["self-minted-signature", "empty-or-default-secret", "plain-compare", "reserialized-body"]
+IDENT = r"[A-Za-z_$][A-Za-z0-9_$]*"
+STRING = r"(?:\"[^\"]*\"|'[^']*'|`[^`]*`)"
+QUOTED = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`''')
+
+
+class Finding(NamedTuple):
+    line: int
+    rule: str
+    detail: str
+
+
+FUNC_PY = re.compile(r"\A\s*(?:async\s+)?def\s")
+FUNC_JS = re.compile(r"\bfunction\b|=>")
+# Class and object-literal methods: `name(...) {` on one line, or `name(...)`
+# with the body `{` at the start of the next line. Control-flow keywords share
+# this shape, so they are excluded.
+METHOD_JS_HEAD = (
+    r"\A\s*(?:(?:static|async|get|set|public|private|protected|override|readonly)\s+)*\*?\s*"
+    r"(?:(?!(?:if|for|while|switch|catch|with|return|function)\b)" + IDENT
+    # Private (#verify), quoted ("verify") and computed (["verify"], [KEY])
+    # method names.
+    + r"|#" + IDENT
+    + r"|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\[[^\[\]]*\])"
+    + r"\s*(?:<[^>]*>)?\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\s*(?::[^{=]*)?"
+)
+METHOD_JS = re.compile(METHOD_JS_HEAD + r"\{\s*\Z")
+METHOD_JS_NEXT_BRACE = re.compile(METHOD_JS_HEAD + r"\Z")
+# The code before a `{` that opens a class body or an object literal.
+CLASS_HEAD = re.compile(r"\bclass\b[^{};]*\Z")
+OBJECT_OPENER = re.compile(r"(?:[=(,:\[?]|&&|\|\||\?\?|\b(?:return|default|yield|await))\s*\Z")
+JS_CONTROL = re.compile(r"\A\s*(?:\}\s*)?(?:if|else|for|while|do|switch|case|default|try|catch|finally|with)\b")
+# Constructors whose result is an HMAC or hash object with an update() method.
+HASHER = re.compile(r"(?:\bcreateHmac|\bcreateHash|\bhmac\.new|\bhmac\.HMAC|\bHMAC|\bhashlib\." + IDENT + r")\s*\(")
+HASHER_NAME = re.compile(r"(?i)\A(?:h|mac|hasher|digest|signer|.*hmac.*|.*hash.*)\Z")
+# "export" may lead a JavaScript/TypeScript declaration.
+DECL = r"(?:export\s+)?(?:(?:const|let|var)\s+)?"
+ASSIGN = re.compile(r"\A\s*" + DECL + r"(" + IDENT + r")\s*(?::[^=]*)?=(?![=>])\s*(.*)\Z")
+ASSIGN_DOTTED = re.compile(
+    r"\A\s*" + DECL + r"((?:" + IDENT + r"\.)*" + IDENT + r")\s*(?::[^=]*)?=(?![=>])\s*(.*)\Z"
+)
+SIGN = re.compile(
+    r"(?:\bgenerateTestHeaderString|\bgenerate_test_header_string|\bcreateHmac|\bhmac\.new|\bhmac\.HMAC|\bHMAC|\.hexdigest|\.digest)\s*\("
+)
+RESERIALIZE = re.compile(r"\bJSON\.stringify\s*\(|\bjson\.dumps\s*\(")
+IGNORE = {"Buffer", "from", "str", "bytes", "bytearray", "encode", "decode", "utf8"}
+VERIFY_CALL = re.compile(r"\b(constructEventAsync|constructEvent|compare_digest|timingSafeEqual)\s*\(")
+BODY_CALL = re.compile(
+    r"(?:\b(constructEventAsync|constructEvent)\s*\(|\.(update)\s*\(|\b(hmac\.new|hmac\.digest|HMAC)\s*\(|\b(hashlib\." + IDENT + r")\s*\()"
+)
+SECRET_NAME = re.compile(r"secret|signing|webhook", re.IGNORECASE)
+# A Python string literal with an optional prefix, such as b"", r'dev' or f"x".
+# An f-string counts only when it has no interpolation: f"{load()}" is a
+# computed value, while f"dev" and f"{{x}}" are constant text.
+PY_LITERAL = (
+    r"(?:(?i:[rub]|br|rb)?(?:\"[^\"]*\"|'[^']*')"
+    r"|(?i:f|fr|rf)(?:\"(?:[^\"{]|\{\{)*\"|'(?:[^'{]|\{\{)*'))"
+)
+FALLBACKS = [
+    # The literal fallback may be positional or the default= keyword, and may
+    # carry a string prefix (b"", r"dev", or an f-string with no {field}).
+    re.compile(r"(?:\bgetenv|\benviron\.get)\s*\(\s*[^,()]*,\s*(?:default\s*=\s*)?" + PY_LITERAL + r"\s*\)"),
+    re.compile(r"\bprocess\.env(?:\." + IDENT + r"|\[[^\]]*\])\s*(?:\|\||\?\?)\s*" + STRING),
+    re.compile(r"\bor\s+" + PY_LITERAL),
+]
+# Empty strings: plain, Python prefixed (b"", r'', f"") and triple-quoted, or a
+# JavaScript empty template literal.
+EMPTY_LITERAL = re.compile(
+    r"\A(?:(?i:[rubf]|br|rb|fr|rf)?(?:\"\"\"\"\"\"|''''''|\"\"|'')|``)\s*;?\s*\Z"
+)
+# A one-line JavaScript destructuring declaration, such as
+# `const { WEBHOOK_SECRET = "" } = process.env;`. Group 1 holds the bindings.
+DESTRUCTURE = re.compile(r"\A\s*" + r"(?:export\s+)?(?:const|let|var)\s*\{(.*)\}\s*(?::[^=]*)?=(?![=>])")
+# A JavaScript literal. A template counts only with no ${...} interpolation:
+# `dev` is constant text, while `${loadSecret()}` is a computed value.
+JS_CONST_LITERAL = (
+    r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\$]|\$(?!\{))*`)"
+)
+# One binding: `KEY = default` or `KEY: alias = default`.
+# A template default that contains ${...} is not a literal.
+DESTRUCTURE_DEFAULT = re.compile(
+    r"\A\s*(?:\.\.\.)?(" + IDENT + r"|" + STRING + r")\s*(?::\s*(" + IDENT + r"))?\s*=\s*("
+    + JS_CONST_LITERAL + r")\s*\Z"
+)
+# Methods that return the signature text (case or surrounding space changed).
+# Boolean and metadata methods, such as isascii() or includes(), do not.
+VALUE_METHODS = frozenset({
+    "lower", "upper", "casefold", "strip", "lstrip", "rstrip", "capitalize", "swapcase",
+    "toLowerCase", "toUpperCase", "toLocaleLowerCase", "toLocaleUpperCase",
+    "trim", "trimStart", "trimEnd", "trimLeft", "trimRight", "normalize",
+    "encode", "decode", "hex",
+})
+COMPARE = re.compile(r"===|!==|==|!=")
+SIG_WORD = re.compile(r"(?<![A-Za-z0-9])sig(?![a-z0-9])")
+LENGTH = re.compile(r"\.length\b|\blen\(")
+# An empty string may carry a Python prefix (b"", rb'', f""); it is still a
+# fixed empty value, not signature data.
+PLAIN_LITERAL = re.compile(
+    r"\A(?:None|null|undefined|true|false|True|False|[0-9]+"
+    r"|(?:[rRbBuU]?[fF][rRbB]?|[rR][bB]?|[bB][rR]?|[uU])?(?:\"\"|''))\Z"
+)
+OPERAND_STOP = set(" \t\r\n\f\v=!<>&|,;{}")
+MAX_LINE = 2000
+MAX_CALLS = 8
+
+
+def language(path: str) -> Optional[str]:
+    lower = path.lower()
+    if lower.endswith(".py"):
+        return "py"
+    for ext in (".js", ".mjs", ".cjs", ".ts"):
+        if lower.endswith(ext):
+            return "js"
+    return None
+
+
+def code_lines(text: str, lang: str) -> List[Tuple[int, str]]:
+    out: List[Tuple[int, str]] = []
+    for number, raw in enumerate(text.split("\n"), 1):
+        line = raw[:-1] if raw.endswith("\r") else raw
+        stripped = line.strip()
+        if stripped == "" or len(line) > MAX_LINE:
+            continue
+        if lang == "py" and stripped.startswith("#"):
+            continue
+        if lang == "js" and (stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*")):
+            continue
+        out.append((number, line))
+    return out
+
+
+def split_scopes(lines: List[Tuple[int, str]], lang: str) -> List[List[Tuple[int, str]]]:
+    return [scope for scope, _ in split_headed_scopes(lines, lang)]
+
+
+def split_headed_scopes(lines: List[Tuple[int, str]], lang: str) -> List[Tuple[List[Tuple[int, str]], bool]]:
+    """Scopes with a flag that is True when a function or method header starts the scope."""
+    if lang == 'py':
+        scopes: List[List[Tuple[int, str]]] = [[]]
+        stack: List[Tuple[int, List[Tuple[int, str]]]] = [(-1, scopes[0])]
+        depth = 0
+        continued = False
+        for item in lines:
+            line = item[1]
+            indent = len(line.expandtabs(8)) - len(line.expandtabs(8).lstrip())
+            in_continuation = depth > 0 or continued
+            while not in_continuation and len(stack) > 1 and indent <= stack[-1][0]:
+                stack.pop()
+            if not in_continuation and FUNC_PY.search(line):
+                scope: List[Tuple[int, str]] = []
+                scopes.append(scope)
+                stack.append((indent, scope))
+            stack[-1][1].append(item)
+            bare = QUOTED.sub('', line).split('#', 1)[0]
+            for char in bare:
+                if char in '([{':
+                    depth += 1
+                elif char in ')]}':
+                    depth = max(0, depth - 1)
+            continued = bare.rstrip().endswith('\\')
+        return [(scope, i > 0) for i, scope in enumerate(scopes)]
+    # JavaScript: a function starts a nested scope. The scope ends when its
+    # body braces close, and later lines return to the enclosing scope.
+    scopes = [[]]
+    open_stack: List[List] = [[-1, True, scopes[0]]]  # [entry depth, body opened, lines]
+    depth = 0
+    for index, item in enumerate(lines):
+        line = item[1]
+        delta = brace_delta(line)
+        following_line = lines[index + 1][1] if index + 1 < len(lines) else None
+        if js_scope_start(line, following_line, lambda: js_member_context(lines, index)):
+            # Leading closes, as in `}, function (err) {`, end the scope before.
+            lead = js_leading_closes(line)
+            depth -= lead
+            close_js_scopes(open_stack, depth)
+            scope = [item]
+            scopes.append(scope)
+            open_stack.append([depth, False, scope])
+            depth += delta + lead
+        else:
+            open_stack[-1][2].append(item)
+            depth += delta
+        top = open_stack[-1]
+        if depth > top[0]:
+            top[1] = True
+        elif not top[1] and len(open_stack) > 1 and top[2][0] is item:
+            # A header with no body brace on this line: the body brace may
+            # start the next line; otherwise it is a one-line callback.
+            following = lines[index + 1][1].lstrip() if index + 1 < len(lines) else ''
+            if not following.startswith('{'):
+                open_stack.pop()
+            continue
+        close_js_scopes(open_stack, depth)
+    headed = [(scope, i > 0) for i, scope in enumerate(scopes) if scope]
+    return headed or [([], False)]
+
+
+REGEX_BEFORE = set("(,=:[!&|?{};+-*%~^<>")
+REGEX_KEYWORDS = re.compile(r"(?:\b(?:return|typeof|case|do|else|in|of|new|delete|void|throw|yield|await))\Z")
+
+
+def js_regex_end(line: str, start: int) -> Optional[int]:
+    """End index (after flags) of a regex literal starting at line[start] == '/'."""
+    i = start + 1
+    in_class = False
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            in_class = ch != "]"
+        elif ch == "[":
+            in_class = True
+        elif ch == "/":
+            if i == start + 1:
+                return None  # "//" is a comment, not an empty regex.
+            i += 1
+            while i < len(line) and (line[i].isalpha()):
+                i += 1
+            return i
+        i += 1
+    return None
+
+
+def js_code_only(line: str) -> str:
+    """Drop JavaScript strings, template literals, regex literals and comments.
+
+    Braces inside these are text, not blocks, so they must not change the
+    scope depth.
+    """
+    out: List[str] = []
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch in "\"'`":
+            q = QUOTED.match(line, i)
+            if not q:
+                break  # An unterminated string runs to the end of the line.
+            out.append("0")  # A value, so a later "/" reads as division.
+            i = q.end()
+            continue
+        if line.startswith("//", i):
+            break
+        if line.startswith("/*", i):
+            close = line.find("*/", i + 2)
+            if close < 0:
+                break
+            i = close + 2
+            continue
+        if ch == "/":
+            before = "".join(out).rstrip()
+            if not before or before[-1] in REGEX_BEFORE or REGEX_KEYWORDS.search(before):
+                end = js_regex_end(line, i)
+                if end is not None:
+                    out.append("0")
+                    i = end
+                    continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def js_leading_closes(line: str) -> int:
+    bare = js_code_only(line)
+    prefix = re.match(r"\A[\s)\],;}]*", bare)
+    return prefix.group(0).count('}') if prefix else 0
+
+
+def close_js_scopes(open_stack: List[List], depth: int) -> None:
+    while len(open_stack) > 1 and open_stack[-1][1] and depth <= open_stack[-1][0]:
+        open_stack.pop()
+
+
+def js_scope_start(line: str, next_line: Optional[str] = None,
+                   member_context: Callable[[], bool] = lambda: True) -> bool:
+    """A function or method header. A method header without its body brace
+    starts a scope only when the next line starts with `{` and the line sits
+    directly in a class body or object literal. Elsewhere `name(...)` followed
+    by a `{` line is a call statement and a plain block."""
+    # `function` or `=>` inside a string, regex or comment is text, not a
+    # function header.
+    return bool(FUNC_JS.search(js_code_only(line)) or METHOD_JS.match(line) or (
+        next_line is not None and next_line.lstrip().startswith('{')
+        and METHOD_JS_NEXT_BRACE.match(line) and member_context()))
+
+
+def js_member_context(lines: List[Tuple[int, str]], index: int) -> bool:
+    """True when line `index` sits directly in a class body or object literal.
+
+    Walk back to the innermost unclosed `{` and read the code before it: a
+    class header opens a class body, and a value position (after `=`, `(`,
+    `,`, `:`, `return` and similar) opens an object literal.
+    """
+    depth = 0
+    for j in range(index - 1, -1, -1):
+        bare = js_code_only(lines[j][1])
+        for k in range(len(bare) - 1, -1, -1):
+            if bare[k] == '}':
+                depth += 1
+            elif bare[k] == '{':
+                if depth:
+                    depth -= 1
+                    continue
+                before = bare[:k]
+                m = j
+                while not before.strip() and m > 0:
+                    m -= 1
+                    before = js_code_only(lines[m][1])
+                before = before.rstrip()
+                return bool(CLASS_HEAD.search(before) or OBJECT_OPENER.search(before))
+    return False
+
+
+def brace_delta(line: str) -> int:
+    bare = js_code_only(line)
+    return bare.count('{') - bare.count('}')
+
+
+def matching_open(text: str, close_index: int) -> Optional[int]:
+    depth = 0
+    for i in range(close_index, -1, -1):
+        if text[i] == ')':
+            depth += 1
+        elif text[i] == '(':
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def hash_receiver(prefix: str, hashers: Set[str]) -> bool:
+    """Return True when the text before `.update(` is an HMAC or hash object."""
+    for _ in range(MAX_CALLS):
+        prefix = prefix.rstrip()
+        if prefix.endswith(')'):
+            # A chained call: createHmac(...).update(...) or x.update(a).update(b).
+            start = matching_open(prefix, len(prefix) - 1)
+            if start is None:
+                return False
+            callee = prefix[:start]
+            if HASHER.search(callee[-80:] + '('):
+                return True
+            if callee.rstrip().endswith('.update'):
+                prefix = callee.rstrip()[:-len('.update')]
+                continue
+            return False
+        m = re.search(r"((?:" + IDENT + r"\.)*(" + IDENT + r"))\Z", prefix)
+        if not m:
+            return False
+        name = m.group(2)
+        return m.group(1) in hashers or name in hashers or bool(HASHER_NAME.match(name))
+    return False
+
+
+def unconditional_js_assignment(scope: List[Tuple[int, str]], index: int, base: int, depth: int) -> bool:
+    """A one-statement assignment directly in the function body, not a branch."""
+    line = scope[index][1]
+    if depth != base or JS_CONTROL.match(line) or ';' in line.rstrip().rstrip(';'):
+        return False
+    if index > 0:
+        previous = scope[index - 1][1].strip()
+        # A braceless branch, such as `if (x)` on the line before, is conditional.
+        if JS_CONTROL.match(previous) and not previous.endswith(('{', '}', ';')):
+            return False
+    return True
+
+
+def escaped_backslashes(line: str, index: int) -> int:
+    """Count the backslashes directly before line[index].
+
+    An odd count escapes the character; an even count, as in "C:\\\\",
+    is pairs of escaped backslashes, so the quote after them is real.
+    """
+    count = 0
+    while index - count - 1 >= 0 and line[index - count - 1] == "\\":
+        count += 1
+    return count
+
+
+def split_args(line: str, open_index: int) -> Optional[List[str]]:
+    args: List[str] = []
+    depth = 0
+    quote = ""
+    current = ""
+    i = open_index
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            current += ch
+            if ch == quote and escaped_backslashes(line, i) % 2 == 0:
+                quote = ""
+        elif ch in "\"'`":
+            quote = ch
+            current += ch
+        elif ch in "([{":
+            depth += 1
+            if depth > 1:
+                current += ch
+        elif ch in ")]}":
+            depth -= 1
+            if depth == 0:
+                args.append(current.strip())
+                return [a for a in args] if args != [""] else []
+            current += ch
+        elif ch == "," and depth == 1:
+            args.append(current.strip())
+            current = ""
+        else:
+            current += ch
+        i += 1
+    return None
+
+
+def names_in(arg: str) -> Set[str]:
+    # Literal string text is not a value, but f-string and template
+    # interpolations are: `${h}` still reads h.
+    bare = mask_strings(arg)
+    return {n for n in re.findall(IDENT, bare) if n not in IGNORE}
+
+
+def minted_alias(rhs: str, minted: Set[str]) -> bool:
+    """An assignment whose root names are all minted values, such as
+    `supplied = made` or `supplied = made.lower()`. Attribute and method
+    names after a dot are not separate values."""
+    bare = mask_strings(rhs)
+    roots = {n for n in re.findall(r"(?<![.\w$])" + IDENT, bare) if n not in IGNORE}
+    return bool(roots) and roots <= minted
+
+
+def _unwrap_parens(text: str) -> str:
+    """Remove parentheses that wrap the whole operand."""
+    while True:
+        stripped = text.strip()
+        solid = solid_strings(stripped)
+        if not (solid.startswith("(") and _bracket_match(solid, 0, True) == len(solid) - 1):
+            return stripped
+        text = stripped[1:-1]
+
+
+def value_preserving_minted(operand: str, minted: Set[str]) -> bool:
+    """A minted value under only value-preserving method calls.
+
+    `expected.lower()` and `expected.toLowerCase()` are still the signature.
+    `expected.isascii()` and `expected.includes(":")` return a boolean, so
+    they are not. A call that is not a method on the minted value is not
+    this shape.
+    """
+    text = _unwrap_parens(operand).strip("!:;")
+    bare = mask_strings(text)
+    methods = re.findall(r"\.(" + IDENT + r")\s*\(", bare)
+    if not methods or any(name not in VALUE_METHODS for name in methods):
+        return False
+    return minted_alias(text, minted)
+
+
+def _preserves_assigned_mint(rhs: str, minted: Set[str]) -> bool:
+    """An alias of minted values, or those values under value-preserving methods.
+
+    `supplied = made` and `supplied = made.lower()` stay minted.
+    `supplied = made.isascii()` does not: the result is a boolean.
+    """
+    methods = re.findall(r"\.(" + IDENT + r")\s*\(", mask_strings(rhs))
+    if methods:
+        return value_preserving_minted(rhs, minted)
+    return minted_alias(rhs, minted)
+
+
+def all_minted(arg: str, minted: Set[str]) -> bool:
+    names = names_in(arg)
+    return bool(names) and names <= minted
+
+
+def self_made(arg: str, minted: Set[str]) -> bool:
+    """A signature minted in this scope, by name or by an inline signing call."""
+    return bool(SIGN.search(mask_strings(arg))) or all_minted(arg, minted)
+
+
+def rule_self_minted(text: str, minted: Set[str]) -> Optional[str]:
+    # Verifier text inside a literal string does not run; calls inside
+    # f-string or template interpolations do. mask_strings keeps offsets.
+    for m in itertools.islice(VERIFY_CALL.finditer(mask_strings(text)), MAX_CALLS):
+        args = split_args(text, m.end() - 1)
+        if args is None:
+            continue
+        name = m.group(1)
+        if name.startswith("constructEvent"):
+            hit = len(args) >= 2 and self_made(args[1], minted)
+        else:
+            hit = len(args) >= 2 and self_made(args[0], minted) and self_made(args[1], minted)
+        if hit:
+            return "the signature given to %s is made inside this function, not read from the request" % name
+    return None
+
+
+def top_level_commas(text: str) -> List[str]:
+    """Split text at commas outside brackets and string literals."""
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    solid = solid_strings(text)
+    for i, ch in enumerate(solid):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _colon_at_depth0(text: str) -> Optional[int]:
+    """Index of a colon that is not inside brackets or string literals."""
+    solid = solid_strings(text)
+    depth = 0
+    for i, ch in enumerate(solid):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == ":" and depth == 0:
+            return i
+    return None
+
+
+def _matching_brace(solid: str, open_at: int) -> Optional[int]:
+    """Index of the `}` that closes the `{` at open_at, or None."""
+    depth = 0
+    for i in range(open_at, len(solid)):
+        ch = solid[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def _destructure_defaults(interior: str) -> List[Tuple[str, Optional[str]]]:
+    """Leaf bindings that have a literal default: (key, alias or None).
+
+    Nested object patterns are walked, so
+    `webhook: { secret = "dev" }` yields the inner `secret` binding.
+    A template default that runs `${...}` is not a literal, so it is skipped.
+    """
+    found: List[Tuple[str, Optional[str]]] = []
+    for part in top_level_commas(interior):
+        binding = DESTRUCTURE_DEFAULT.match(part)
+        if binding:
+            found.append((binding.group(1).strip("\"'`"), binding.group(2)))
+            continue
+        colon = _colon_at_depth0(part)
+        if colon is None:
+            continue
+        right = part[colon + 1:].lstrip()
+        solid = solid_strings(right)
+        if not solid.startswith("{"):
+            continue
+        end = _matching_brace(solid, 0)
+        if end is None:
+            continue
+        found.extend(_destructure_defaults(right[1:end]))
+    return found
+
+
+def rule_destructured_secret(text: str) -> Optional[str]:
+    """A destructured secret with a literal default, such as
+    `const { WEBHOOK_SECRET = "" } = process.env;` or
+    `const { webhook: { secret = "dev" } } = config;`."""
+    m = DESTRUCTURE.match(text)
+    if not m:
+        return None
+    for key, alias in _destructure_defaults(m.group(1)):
+        if not (SECRET_NAME.search(key) or (alias and SECRET_NAME.search(alias))):
+            continue
+        return "%s falls back to a literal value when no secret is configured" % (alias or key)
+    return None
+
+
+def rule_secret(text: str) -> Optional[str]:
+    m = ASSIGN_DOTTED.match(text)
+    if not m:
+        return rule_destructured_secret(text)
+    name = m.group(1).split(".")[-1]
+    if not SECRET_NAME.search(name):
+        return None
+    rhs = m.group(2)
+    if EMPTY_LITERAL.match(rhs):
+        return "%s is set to an empty string" % name
+    for pattern in FALLBACKS:
+        if pattern.search(rhs):
+            return "%s falls back to a literal value when no secret is configured" % name
+    return None
+
+
+def left_operand(text: str) -> str:
+    end = len(text.rstrip())
+    start = end
+    while start > 0 and text[start - 1] not in OPERAND_STOP:
+        start -= 1
+    return text[start:end]
+
+
+def right_operand(text: str) -> str:
+    start = len(text) - len(text.lstrip())
+    end = start
+    while end < len(text) and text[end] not in OPERAND_STOP:
+        end += 1
+    return text[start:end]
+
+
+def solid_strings(text: str) -> str:
+    """Fill each string literal with a non-stop character, same length."""
+    return QUOTED.sub(lambda q: "x" * len(q.group(0)), text)
+
+
+def _bracket_match(solid: str, index: int, forward: bool) -> Optional[int]:
+    """Index of the bracket that pairs with the one at index, or None."""
+    opens, closes = "([", ")]"
+    depth = 0
+    step = 1 if forward else -1
+    i = index
+    while 0 <= i < len(solid):
+        c = solid[i]
+        if c in (opens if forward else closes):
+            depth += 1
+        elif c in (closes if forward else opens):
+            depth -= 1
+            if depth == 0:
+                return i
+        i += step
+    return None
+
+
+def _walk_back(solid: str, start: int) -> int:
+    """Move start left over one operand piece; bracketed groups stay whole."""
+    while start > 0:
+        c = solid[start - 1]
+        if c in ")]":
+            j = _bracket_match(solid, start - 1, False)
+            if j is not None:
+                start = j
+                continue
+        if c in OPERAND_STOP:
+            break
+        start -= 1
+    return start
+
+
+def top_level(operand: str) -> str:
+    """Operand text with nested bracket contents removed.
+
+    Outer brackets that wrap the whole operand are opened first. A call such
+    as compute(len(payload), payload) becomes compute(), so a length call
+    nested in an argument does not make the whole operand a length.
+    """
+    solid = solid_strings(operand.strip())
+    while solid.startswith("(") and _bracket_match(solid, 0, True) == len(solid) - 1:
+        solid = solid[1:-1].strip()
+    out = []
+    depth = 0
+    for c in solid:
+        if c in "([":
+            if depth == 0:
+                out.append(c)
+            depth += 1
+        elif c in ")]" and depth > 0:
+            depth -= 1
+            if depth == 0:
+                out.append(c)
+        elif depth == 0:
+            out.append(c)
+    return "".join(out)
+
+
+def _walk_forward(solid: str, end: int) -> int:
+    """Move end right over one operand piece; bracketed groups stay whole."""
+    n = len(solid)
+    while end < n:
+        c = solid[end]
+        if c in "([":
+            j = _bracket_match(solid, end, True)
+            if j is not None:
+                end = j + 1
+                continue
+        if c in OPERAND_STOP:
+            break
+        end += 1
+    return end
+
+
+def expression_operand(solid: str, pos: int, left: bool) -> Tuple[int, int]:
+    """Bounds of the whole operand next to a comparison at pos.
+
+    solid is the line with string literals filled, so text such as the "=" in
+    "sha256=" does not end the operand. A "+" between parts joins them with
+    any spacing, so header == "sha256=" +digest yields the full right side.
+    """
+    n = len(solid)
+    if left:
+        end = pos
+        while end > 0 and solid[end - 1] in " \t":
+            end -= 1
+        start = end
+        while True:
+            start = _walk_back(solid, start)
+            k = start
+            if not (start < end and solid[start] == "+"):
+                # The piece does not start with "+": look for a "+" before it.
+                while k > 0 and solid[k - 1] in " \t":
+                    k -= 1
+                if not (k > 0 and solid[k - 1] == "+"):
+                    break
+                k -= 1
+            while k > 0 and solid[k - 1] in " \t":
+                k -= 1
+            if k == 0 or solid[k - 1] in OPERAND_STOP:
+                break
+            start = k
+        return start, end
+    start = pos
+    while start < n and solid[start] in " \t":
+        start += 1
+    end = start
+    while True:
+        end = _walk_forward(solid, end)
+        k = end
+        if not (end > start and solid[end - 1] == "+"):
+            # The piece does not end with "+": look for a "+" after it.
+            while k < n and solid[k] in " \t":
+                k += 1
+            if not (k < n and solid[k] == "+"):
+                break
+            k += 1
+        while k < n and solid[k] in " \t":
+            k += 1
+        if k >= n or solid[k] in OPERAND_STOP:
+            break
+        end = k
+    return start, end
+
+
+# Names for signature metadata, such as signature_algorithm, digest_size or
+# sig_version. They are configuration values, not secrets, so a plain
+# comparison of them is not a timing leak.
+_METADATA_WORDS = ("algorithm", "algo", "alg", "version", "size", "length", "len", "type",
+                   "kind", "scheme", "method", "format", "encoding", "count")
+# The suffix follows "_" in any case (signature_Algorithm, SIG_ALG), or starts
+# a camel-case word: after a lower-case letter or digit in any case (sigVersion,
+# signatureALG), or after an acronym as Upper+lower (HMACType).
+SIG_METADATA = re.compile(
+    r"_(?i:%s)\Z|(?<=[a-z0-9])(?:%s)\Z|(?<=[A-Z])(?:%s)\Z" % (
+        "|".join(_METADATA_WORDS),
+        "|".join("[%s](?i:%s)" % (w[0].upper(), w[1:]) for w in _METADATA_WORDS),
+        "|".join(w.capitalize() for w in _METADATA_WORDS)))
+
+
+def sig_name(name: str) -> bool:
+    """A name that holds a signature or digest value, not its metadata."""
+    lower = name.lower()
+    if not ("signature" in lower or "digest" in lower or SIG_WORD.search(name)):
+        return False
+    return not SIG_METADATA.search(name)
+
+
+# An operand that is only one string literal, with no interpolation: a value
+# such as "signature.created", not an accessor such as headers.get("X-Signature").
+# f-strings and templates with ${...} are left out, because they run code.
+VALUE_LITERAL = re.compile(
+    r"\A(?:(?:[rRuU]|[bB][rR]?|[rR][bB])?(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
+    r"|`(?:\\.|[^`\\$]|\$(?!\{))*`)\Z"
+)
+
+
+def sig_like(operand: str, minted: Set[str]) -> bool:
+    # A standalone value literal, such as event_type == "signature", is an
+    # enum or event name, not a signature.
+    if VALUE_LITERAL.match(operand.strip().strip("()!:;").strip()):
+        return False
+    # Other words inside strings count, such as a "X-Signature" header name.
+    if any(sig_name(n) for n in re.findall(IDENT, operand)):
+        return True
+    if operand.strip("()!:;") in minted:
+        return True
+    # A minted value under a value-preserving method, such as
+    # expected.lower() or expected.toLowerCase(), is still the signature.
+    # Boolean and metadata methods are not.
+    if value_preserving_minted(operand, minted):
+        return True
+    # A concatenation such as "sha256=" + expected is signature-like when
+    # one of its parts was minted in this function.
+    return "+" in operand and bool(names_in(operand) & minted)
+
+
+FSTRING_PREFIX = re.compile(r"(?<![A-Za-z0-9_])[rRbBuU]?[fF][rRbB]?\Z")
+# Any Python string prefix (f, rb, u, ...) directly before a quote.
+STRING_PREFIX = re.compile(r"(?<![A-Za-z0-9_$])(?:[rRbBuU]?[fF][rRbB]?|[rR][bB]?|[bB][rR]?|[uU])\Z")
+
+
+def interpolations(body: str, js: bool) -> List[Tuple[int, int]]:
+    """Spans of executable expressions inside an f-string or template body."""
+    spans: List[Tuple[int, int]] = []
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if js:
+            opens = body.startswith("${", i)
+            start = i + 2
+        else:
+            if body.startswith("{{", i) or body.startswith("}}", i):
+                i += 2
+                continue
+            opens = ch == "{"
+            start = i + 1
+        if not opens:
+            i += 1
+            continue
+        depth = 1
+        j = start
+        while j < len(body) and depth:
+            if body[j] in "\"'`":
+                # A string inside the expression: its braces are text.
+                q = QUOTED.match(body, j)
+                if q:
+                    j = q.end()
+                    continue
+            if body[j] == "{":
+                depth += 1
+            elif body[j] == "}":
+                depth -= 1
+            j += 1
+        end = j - 1 if depth == 0 else len(body)
+        spans.append((start, end))
+        i = j
+    return spans
+
+
+def mask_strings(text: str) -> str:
+    """Blank out literal string text; keep f-string and template interpolations."""
+    out = []
+    pos = 0
+    for q in QUOTED.finditer(text):
+        lit = q.group(0)
+        before = text[pos:q.start()]
+        prefix = STRING_PREFIX.search(text[:q.start()]) if lit[0] != "`" else None
+        if prefix and prefix.start() >= pos:
+            # A string prefix such as f or rb is part of the literal, not a
+            # name that the expression reads.
+            before = before[:len(before) - len(prefix.group(0))] + " " * len(prefix.group(0))
+        out.append(before)
+        pos = q.end()
+        js = lit[0] == "`"
+        if js or FSTRING_PREFIX.search(text[:q.start()]):
+            body = lit[1:-1]
+            masked = [" "] * len(lit)
+            for a, b in interpolations(body, js):
+                masked[a + 1:b + 1] = mask_strings(body[a:b])
+            out.append("".join(masked))
+        else:
+            out.append(" " * len(lit))
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def rule_compare(text: str, minted: Set[str]) -> Optional[str]:
+    # Operators inside literal string text are not comparisons; operators
+    # inside f-string or template-literal interpolations still run.
+    masked = mask_strings(text)
+    solid = solid_strings(text)
+    literals = [(q.start(), q.end()) for q in QUOTED.finditer(text)]
+    for m in itertools.islice(COMPARE.finditer(masked), MAX_CALLS):
+        left = text[: m.start()]
+        right = text[m.end():]
+        if any(a <= m.start() < b for a, b in literals):
+            # Inside an f-string or template interpolation: keep the
+            # character scan on the raw text.
+            lop = left_operand(left)
+            rop = right_operand(right)
+        else:
+            a, b = expression_operand(solid, m.start(), True)
+            lop = text[a:b]
+            a, b = expression_operand(solid, m.end(), False)
+            rop = text[a:b]
+        if lop == "" or rop == "":
+            continue
+        if re.search(r"\btypeof\s+[^\s]*\s*\Z", left):
+            continue
+        if PLAIN_LITERAL.match(lop.strip("()!:;")) or PLAIN_LITERAL.match(rop.strip("()!:;")):
+            continue
+        if LENGTH.search(top_level(lop)) or LENGTH.search(top_level(rop)):
+            continue
+        if sig_like(lop, minted) or sig_like(rop, minted):
+            return "a signature is compared with %s; use a constant-time compare" % m.group(0)
+    return None
+
+
+def rule_reserialized(text: str, bodies: Set[str], lang: str, hashers: Optional[Set[str]] = None) -> Optional[str]:
+    # Body-call text inside a literal string does not run; calls inside
+    # f-string or template interpolations do. mask_strings keeps offsets.
+    for m in itertools.islice(BODY_CALL.finditer(mask_strings(text)), MAX_CALLS):
+        args = split_args(text, m.end() - 1)
+        if args is None:
+            continue
+        if m.group(2) and not hash_receiver(text[:m.start()], hashers or set()):
+            continue  # update() on an object not known to be an HMAC or hash.
+        name = m.group(1) or m.group(2) or m.group(3) or m.group(4)
+        if m.group(4):
+            # A hashlib constructor hashes its data argument directly; any
+            # argument that is a re-serialized body counts.
+            if any(RESERIALIZE.search(arg) or (names_in(arg) & bodies) for arg in args):
+                return "%s is given a re-serialized body; use the raw request body" % name
+            continue
+        if m.group(3) and lang == 'py':
+            kw = next((re.match(r"\A\s*msg\s*=\s*(.*)\Z", arg) for arg in args
+                       if re.match(r"\A\s*msg\s*=", arg)), None)
+            positional = [arg for arg in args if not re.match(r"\A\s*" + IDENT + r"\s*=", arg)]
+            if kw:
+                arg = kw.group(1)
+            elif len(positional) >= 2:
+                arg = positional[1]
+            else:
+                continue
+        elif m.group(3):
+            if len(args) < 2:
+                continue
+            arg = args[1]
+        else:
+            if not args:
+                continue
+            arg = args[0]
+        if RESERIALIZE.search(arg) or (names_in(arg) & bodies):
+            return "%s is given a re-serialized body; use the raw request body" % name
+    return None
+
+
+def unconditional_python_assignments(text: str) -> Dict[Tuple[int, str], Set[str]]:
+    """Find simple assignments executed directly in a module or function body.
+
+    Branches and invalid snippets are deliberately excluded. Their control flow
+    cannot safely justify discarding provenance in this line-oriented scanner.
+    """
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return {}
+    direct: Dict[Tuple[int, str], Set[str]] = {}
+    statement_counts: Dict[int, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.stmt):
+            statement_counts[node.lineno] = statement_counts.get(node.lineno, 0) + 1
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for stmt in node.body:
+            if stmt.end_lineno != stmt.lineno or statement_counts[stmt.lineno] != 1:
+                continue
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                direct[(stmt.lineno, stmt.targets[0].id)] = {child.id for child in ast.walk(stmt.value) if isinstance(child, ast.Name)}
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                direct[(stmt.lineno, stmt.target.id)] = {child.id for child in ast.walk(stmt.value) if isinstance(child, ast.Name)}
+            elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and dotted_name(stmt.targets[0]):
+                # A property such as self.ctx: reads include dotted names, so
+                # self.ctx = self.ctx.copy() still reads the old value.
+                reads = {child.id for child in ast.walk(stmt.value) if isinstance(child, ast.Name)}
+                reads |= {name for name in map(dotted_name, ast.walk(stmt.value)) if name}
+                direct[(stmt.lineno, dotted_name(stmt.targets[0]) or '')] = reads
+    return direct
+
+
+def dotted_name(node: ast.AST) -> Optional[str]:
+    """self.ctx for an attribute chain on a plain name; None otherwise."""
+    if not isinstance(node, ast.Attribute):
+        return None
+    parts = [node.attr]
+    value = node.value
+    while isinstance(value, ast.Attribute):
+        parts.append(value.attr)
+        value = value.value
+    if not isinstance(value, ast.Name):
+        return None
+    parts.append(value.id)
+    return ".".join(reversed(parts))
+
+
+def scan(text: str, lang: str) -> List[Finding]:
+    found: List[Finding] = []
+    direct_assignments = unconditional_python_assignments(text) if lang == 'py' else {}
+    for scope, headed in split_headed_scopes(code_lines(text, lang), lang):
+        minted: Set[str] = set()
+        bodies: Set[str] = set()
+        hashers: Set[str] = set()
+        # JavaScript body depth: one level inside a function header, or the
+        # module level for the first scope.
+        depth = 0
+        base = 0
+        if lang == 'js' and headed:
+            # The body brace may end the header line or start the next line.
+            if brace_delta(scope[0][1]) > 0 or (len(scope) > 1 and scope[1][1].lstrip().startswith('{')):
+                base = 1
+        for index, (number, line) in enumerate(scope):
+            assigned = ASSIGN.match(line)
+            if assigned and lang == 'py' and (number, assigned.group(1)) in direct_assignments:
+                name = assigned.group(1)
+                if not (direct_assignments[(number, name)] & (minted | bodies | hashers)):
+                    minted.discard(name)
+                    bodies.discard(name)
+                    hashers.discard(name)
+            elif assigned and lang == 'js':
+                name = assigned.group(1)
+                if (unconditional_js_assignment(scope, index, base, depth)
+                        and not (names_in(assigned.group(2)) & (minted | bodies | hashers))):
+                    minted.discard(name)
+                    bodies.discard(name)
+                    hashers.discard(name)
+            dotted = None if assigned else ASSIGN_DOTTED.match(line)
+            if dotted and "." in dotted.group(1):
+                # A property reassignment, such as this.ctx = new Map(), clears
+                # stale hasher provenance when it runs unconditionally and does
+                # not read the old value.
+                prop = dotted.group(1)
+                reads_old = re.search(r"(?<![\w$.])" + re.escape(prop) + r"(?![\w$])", mask_strings(dotted.group(2)))
+                if lang == 'py':
+                    clear = (number, prop) in direct_assignments and not (
+                        direct_assignments[(number, prop)] & (minted | bodies | hashers))
+                else:
+                    clear = (unconditional_js_assignment(scope, index, base, depth)
+                             and not (names_in(dotted.group(2)) & (minted | bodies | hashers)))
+                if clear and not reads_old:
+                    hashers.discard(prop)
+            if lang == 'js':
+                depth += brace_delta(line)
+            if assigned and (
+                    SIGN.search(mask_strings(assigned.group(2)))
+                    or _preserves_assigned_mint(assigned.group(2), minted)):
+                # A signing call, or a simple alias or encoding of a minted value.
+                minted.add(assigned.group(1))
+            if assigned and (RESERIALIZE.search(assigned.group(2)) or (
+                    names_in(assigned.group(2)) & bodies
+                    and not SIGN.search(assigned.group(2)) and not HASHER.search(assigned.group(2)))):
+                # A re-serialized body, or an alias or encoding of one.
+                bodies.add(assigned.group(1))
+            target = assigned or ASSIGN_DOTTED.match(line)
+            if target and HASHER.search(target.group(2)) and not re.search(r"\.(?:hex)?digest\s*\(", target.group(2)):
+                # Simple names (h) and properties (this.ctx, self.ctx).
+                hashers.add(target.group(1))
+            checks: List[Tuple[str, Optional[str]]] = [
+                (RULES[0], rule_self_minted(line, minted)),
+                (RULES[1], rule_secret(line)),
+                (RULES[2], rule_compare(line, minted)),
+                (RULES[3], rule_reserialized(line, bodies, lang, hashers)),
+            ]
+            for rule, detail in checks:
+                if detail is not None:
+                    found.append(Finding(number, rule, detail))
+    found.sort(key=lambda f: (f.line, RULES.index(f.rule)))
+    return found
